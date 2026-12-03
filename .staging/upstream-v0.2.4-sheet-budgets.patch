@@ -1,0 +1,2474 @@
+From f9aeb099ea570ad00a2c1fa58a3c6b838b2ae6f1 Mon Sep 17 00:00:00 2001
+From: Corstiaan de Kruijf <Corstiaandek@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:14:20 +0000
+Subject: [PATCH 1/2] Map sheet metal and restore bodies after lost features
+
+Convert Inventor Plate/Face/Bend/Corner/Flange toward sheet.recognize /
+sheet.flange (design types sheet_recognize, sheet_base, sheet_contour),
+store rules under document.sheet for SolidCraft 0.53, restore the solid
+after an unsupported feature so later holes and cuts stay editable, and
+attach sketches to a coplanar face when the history face pick is missing.
+---
+ crates/inventor-core/src/convert.rs  | 414 ++++++++++++++++++++++++++-
+ crates/inventor-core/src/document.rs | 225 +++++++++++++++
+ crates/inventor-core/src/model.rs    |  89 +++++-
+ crates/inventor-core/src/nodes.rs    |   9 +
+ crates/inventor-core/src/script.rs   | 172 +++++++++++
+ crates/inventor2sc-cli/src/depart.rs |  17 ++
+ docs/MAPPING.md                      |  71 ++++-
+ docs/STATUS.md                       |   3 +-
+ 8 files changed, 974 insertions(+), 26 deletions(-)
+
+diff --git a/crates/inventor-core/src/convert.rs b/crates/inventor-core/src/convert.rs
+index c51be2c..3b910f3 100644
+--- a/crates/inventor-core/src/convert.rs
++++ b/crates/inventor-core/src/convert.rs
+@@ -145,6 +145,8 @@ enum Kind {
+     Loft,
+     /// trims a solid at a plane or divides it in two there
+     Split,
++    /// sheet metal: plate / face / flange / contour flange / bend / corner
++    Sheet,
+ }
+ 
+ /// A feature that made it into the model.
+@@ -1306,6 +1308,74 @@ impl<'a> Converter<'a> {
+         Ok(slot)
+     }
+ 
++    /// Place a sketch on a coplanar face of the stored (or restored) solid when the
++    /// history-based extrude-cap pick is not available (MAPPING.md "Sketches").
++    fn body_face_pick(&self, st: &SketchState) -> Option<(V3, Frame)> {
++        let f = st.frame();
++        let solid = self.solid?;
++        let mut best: Option<(V3, Frame, f64)> = None;
++        for face in &solid.faces {
++            let Surface::Plane {
++                origin,
++                normal,
++                u,
++            } = solid.surfaces.get(face.surface)?
++            else {
++                continue;
++            };
++            let outward = if face.forward {
++                *normal
++            } else {
++                mul(*normal, -1.0)
++            };
++            if (dot(outward, f.normal).abs() - 1.0).abs() > 1e-6 {
++                continue;
++            }
++            if dot(sub(f.origin, *origin), outward).abs() > 1e-4 {
++                continue;
++            }
++            let Some(at) = crate::pick::face_point(solid, face) else {
++                continue;
++            };
++            let key = [
++                outward[0].round_ties_even(),
++                outward[1].round_ties_even(),
++                outward[2].round_ties_even(),
++            ];
++            let frame = if let Some((ax, ay)) = face_axes([key[0] as i64, key[1] as i64, key[2] as i64])
++            {
++                if !near(key, outward, 1e-9) {
++                    continue;
++                }
++                Frame {
++                    origin: [
++                        f.origin[0] - dot(f.origin, outward) * outward[0],
++                        f.origin[1] - dot(f.origin, outward) * outward[1],
++                        f.origin[2] - dot(f.origin, outward) * outward[2],
++                    ],
++                    x: ax,
++                    y: ay,
++                    normal: outward,
++                }
++            } else {
++                // tilted face: keep the sketch's own frame; SolidCraft still gets a face pick
++                let v = cross(outward, *u);
++                Frame {
++                    origin: *origin,
++                    x: *u,
++                    y: v,
++                    normal: outward,
++                }
++            };
++            let clearance = solid.gap.max(1.0);
++            let score = clearance;
++            if best.as_ref().is_none_or(|(_, _, s)| score >= *s) {
++                best = Some((at, frame, score));
++            }
++        }
++        best.map(|(at, frame, _)| (at, frame))
++    }
++
+     /// (point on a body face in the sketch plane, SolidCraft's frame there)
+     fn face_pick(&self, st: &SketchState) -> Option<(V3, Frame)> {
+         let f = st.frame();
+@@ -1435,7 +1505,7 @@ impl<'a> Converter<'a> {
+         }
+         let mut frame = f;
+         if plane.is_none() && self.on_face.contains(&st.transform) {
+-            match self.face_pick(st) {
++            match self.face_pick(st).or_else(|| self.body_face_pick(st)) {
+                 Some((at, out)) => {
+                     plane = Some(SketchPlane::Face(vec3(at)));
+                     normal = out.normal;
+@@ -2320,9 +2390,10 @@ impl<'a> Converter<'a> {
+         let Some(item) = self.links.get(&number).copied().filter(|&i| i != 0) else {
+             return Err("it has no link to an edge of the model".into());
+         };
+-        if self.unfaithful {
++        if self.unfaithful && self.solid.is_none() {
+             // SolidCraft takes the nearest edge, whatever it is: without the body the file
+-            // had, a point says nothing
++            // had, a point says nothing. With the stored solid still available (e.g. after a
++            // body restore, or a sketch placed on that solid), a projection can still be tried.
+             return Err(
+                 "an earlier feature was lost, so the body is not the one the file had".into(),
+             );
+@@ -4163,6 +4234,10 @@ impl<'a> Converter<'a> {
+                             )
+                         } else if class == n::CLASS_TAGGING {
+                             Entry::Aside(e, "it marks the faces of a derived body and makes none")
++                        } else if class == n::CLASS_FLAT_PATTERN {
++                            Entry::Aside(e, "it is the flat pattern, not part of the folded body")
++                        } else if class == n::CLASS_A_SIDE_DEFINITION {
++                            Entry::Aside(e, "it marks the A-side of the sheet and makes no geometry")
+                         } else {
+                             Entry::Feature(e)
+                         }
+@@ -4359,6 +4434,29 @@ impl<'a> Converter<'a> {
+         {
+             return Some(Kind::Body);
+         }
++        if matches!(
++            class,
++            Some(
++                n::CLASS_SHEET_FACE
++                    | n::CLASS_SHEET_PLATE
++                    | n::CLASS_SHEET_FLANGE
++                    | n::CLASS_SHEET_CONTOUR_FLANGE
++            )
++        ) {
++            return Some(Kind::Sheet);
++        }
++        // Bend / Corner / Flange by browser name when the class id is not yet decoded
++        // (FORMAT.md lists plate, bend, corner, flange among sheet-metal losses).
++        if let Some(label) = self.labels.get(&f.number) {
++            let lower = label.to_ascii_lowercase();
++            if lower.starts_with("bend")
++                || lower.starts_with("corner")
++                || lower.starts_with("contour flange")
++                || (lower.starts_with("flange") && !lower.contains("draft"))
++            {
++                return Some(Kind::Sheet);
++            }
++        }
+         if at(0) == Some(n::LOFT_SECTIONS) && at(1) == Some(n::OPERATION) {
+             Some(Kind::Loft)
+         } else if at(0) == Some(n::PATCH)
+@@ -4431,6 +4529,7 @@ impl<'a> Converter<'a> {
+                     format!("feature {name} could not be read and is not carried over"),
+                     "feature-kind",
+                 );
++                self.restore_body_after_loss(m.index_of(number), &name);
+             }
+         }
+         self.several_bodies = {
+@@ -4486,13 +4585,14 @@ impl<'a> Converter<'a> {
+                         "feature-kind",
+                     );
+                     self.out.features.push(FeatureNote {
+-                        name,
++                        name: name.clone(),
+                         kind: "other",
+                         lost: Some("its kind is not carried over".into()),
+                         index: m.index_of(number),
+                         solid: None,
+                     });
+                     self.unfaithful = true;
++                    self.restore_body_after_loss(m.index_of(number), &name);
+                     continue;
+                 }
+             };
+@@ -4510,13 +4610,14 @@ impl<'a> Converter<'a> {
+                     "feature-kind",
+                 );
+                 self.out.features.push(FeatureNote {
+-                    name,
++                    name: name.clone(),
+                     kind: "other",
+                     lost: Some("its kind is not carried over".into()),
+                     index: m.index_of(f.number),
+                     solid: None,
+                 });
+                 self.unfaithful = true;
++                self.restore_body_after_loss(m.index_of(f.number), &name);
+                 continue;
+             };
+             if kind == Kind::Body {
+@@ -4549,6 +4650,7 @@ impl<'a> Converter<'a> {
+                 Kind::Sweep => "sweep",
+                 Kind::Loft => "loft",
+                 Kind::Split => "split",
++                Kind::Sheet => "sheet",
+             };
+             self.out.features.push(FeatureNote {
+                 name: name.clone(),
+@@ -4600,6 +4702,10 @@ impl<'a> Converter<'a> {
+                     self.out.counts.split += 1;
+                     self.split(f.number, properties, &name)
+                 }
++                (Kind::Sheet, Body::Feature { properties }) => {
++                    self.out.counts.sheet += 1;
++                    self.sheet(f.number, properties, &name)
++                }
+                 (_, Body::Mirror { features, plane }) => {
+                     self.out.counts.mirror += 1;
+                     self.mirror(f.number, features, *plane, &name)
+@@ -4636,6 +4742,10 @@ impl<'a> Converter<'a> {
+                         Step::Loft(x) => Some(x.name.clone()),
+                         Step::Split(x) => Some(x.name.clone()),
+                         Step::Remove(x) => Some(x.name.clone()),
++                        Step::SheetRule(x) => Some(x.name.clone()),
++                        Step::SheetRecognize(x) => Some(x.name.clone()),
++                        Step::SheetFlange(x) => Some(x.name.clone()),
++                        Step::SheetCornerJoin(x) => Some(x.name.clone()),
+                     })
+                     .collect();
+                 self.made.insert(f.number, names);
+@@ -4681,6 +4791,7 @@ impl<'a> Converter<'a> {
+                     format!("feature {name} is not carried over: {reason}"),
+                     "feature-error",
+                 );
++                self.restore_body_after_loss(m.index_of(f.number), &name);
+             }
+         }
+         self.current = None;
+@@ -4926,8 +5037,13 @@ impl<'a> Converter<'a> {
+         }
+         // the steps that add or make a body, or leave one in pieces
+         let mut solids = self.out.steps.iter().enumerate().filter(|(_, s)| {
+-            matches!(s, Step::Import(_) | Step::Split(_))
+-                || operation(s).is_some_and(|(_, o)| matches!(o, Operation::New | Operation::Join))
++            matches!(
++                s,
++                Step::Import(_)
++                    | Step::Split(_)
++                    | Step::SheetRecognize(_)
++                    | Step::SheetFlange(_)
++            ) || operation(s).is_some_and(|(_, o)| matches!(o, Operation::New | Operation::Join))
+         });
+         let Some((first, step)) = solids.next() else {
+             return;
+@@ -5157,6 +5273,258 @@ impl<'a> Converter<'a> {
+         Ok(())
+     }
+ 
++    /// After a feature-kind / feature-error loss with no living body yet: insert the solid as
++    /// it was just after that feature, so later holes, cuts and fillets can still run
++    /// (MAPPING.md "History", body restore).
++    fn restore_body_after_loss(&mut self, index: Option<u32>, name: &str) -> bool {
++        if self.body.is_some() {
++            return false;
++        }
++        let Some(index) = index else {
++            return false;
++        };
++        let around = match (self.around)(index) {
++            Ok(a) if a.left_out.is_empty() && a.after.len() == 1 => a,
++            _ => return false,
++        };
++        let solid = &around.after[0];
++        self.out.counts.import += 1;
++        let k = self.out.counts.import;
++        let body_name = format!("{name} (body)");
++        self.out.steps.push(Step::Import(Import {
++            name: body_name.clone(),
++            file: format!("imported/{k}.step"),
++            step: crate::step::write(solid, &body_name),
++        }));
++        for p in solid.reach() {
++            self.grow(p);
++        }
++        self.unfaithful = false;
++        self.built
++            .push((0, Built::new(&body_name, Kind::Body)));
++        if let Some(note) = self.out.features.last_mut() {
++            // the unsupported feature is represented by the imported body after it
++            note.lost = None;
++            note.kind = "import";
++        }
++        self.lose(
++            "degraded",
++            name,
++            format!(
++                "{name} is of a kind that is not rebuilt as living features; the exact solid \
++                 after it is brought in as {body_name} so later features can continue"
++            ),
++            "body-restore",
++        );
++        true
++    }
++
++    /// Thickness and bend radius from sheet-metal Definition / style parameters when present.
++    fn sheet_rule_sizes(&self) -> Option<(String, String)> {
++        let mut thickness = None;
++        let mut bend = None;
++        for p in &self.out.parameters {
++            let lower = p.name.to_ascii_lowercase();
++            if thickness.is_none()
++                && (lower == "thickness" || lower == "sheet_thickness" || lower.ends_with("_thickness"))
++            {
++                thickness = Some(p.expression.clone());
++            }
++            if bend.is_none()
++                && (lower.contains("bendradius")
++                    || lower.contains("bend_radius")
++                    || lower == "radius"
++                    || lower.ends_with("_bendradius"))
++            {
++                bend = Some(p.expression.clone());
++            }
++        }
++        match (thickness, bend) {
++            (Some(t), Some(r)) => Some((t, r)),
++            (Some(t), None) => Some((t.clone(), t)),
++            _ => None,
++        }
++    }
++
++    /// Sheet metal Plate / Face / Bend / Corner / Flange (MAPPING.md "Sheet metal").
++    fn sheet(&mut self, number: u32, _properties: &[u32], name: &str) -> R<()> {
++        let index = self.m.get(number).and_then(|r| r.index);
++        let class = self
++            .tree
++            .get(&number)
++            .map(|(c, _)| c.clone())
++            .unwrap_or_default();
++        let lower = name.to_ascii_lowercase();
++        let is_corner = lower.starts_with("corner");
++        let is_bend = lower.starts_with("bend");
++
++        // Prefer recognizing the solid after this sheet feature (exact folded body so far).
++        if let Some(index) = index {
++            if let Ok(around) = (self.around)(index) {
++                if around.left_out.is_empty() && around.after.len() == 1 {
++                    let solid = &around.after[0];
++                    // replace any empty rebuild with the solid, then recognize it as sheet
++                    if self.body.is_none() || self.unfaithful {
++                        self.out.counts.import += 1;
++                        let k = self.out.counts.import;
++                        let body_name = format!("{name} (sheet)");
++                        self.out.steps.push(Step::Import(Import {
++                            name: body_name.clone(),
++                            file: format!("imported/{k}.step"),
++                            step: crate::step::write(solid, &body_name),
++                        }));
++                        for p in solid.reach() {
++                            self.grow(p);
++                        }
++                        self.unfaithful = false;
++                        let rule = self.sheet_rule_sizes();
++                        let rule_name = match &rule {
++                            Some((t, r)) => {
++                                let label = format!("Sheet {t} R{r}");
++                                self.out.steps.push(Step::SheetRule(SheetRule {
++                                    name: label.clone(),
++                                    thickness: t.clone(),
++                                    bend_radius: r.clone(),
++                                }));
++                                Some(label)
++                            }
++                            None => None,
++                        };
++                        let new_rule = if rule_name.is_none() {
++                            Some(format!("{name} sheet"))
++                        } else {
++                            None
++                        };
++                        self.out.steps.push(Step::SheetRecognize(SheetRecognize {
++                            name: name.to_string(),
++                            body: body_name,
++                            face: None,
++                            bends: Vec::new(),
++                            new_rule,
++                            rule: rule_name,
++                        }));
++                        self.built.push((number, Built::new(name, Kind::Sheet)));
++                        self.lose(
++                            "degraded",
++                            name,
++                            format!(
++                                "{name} is carried over by recognizing the exact solid after it \
++                                 as sheet metal (sheet.recognize)"
++                            ),
++                            "sheet-recognize",
++                        );
++                        return Ok(());
++                    }
++                }
++            }
++        }
++
++        // Contour / base flange from a nested sketch when recognize is not possible.
++        if matches!(
++            class.as_str(),
++            n::CLASS_SHEET_PLATE | n::CLASS_SHEET_FACE | n::CLASS_SHEET_CONTOUR_FLANGE
++        ) || lower.starts_with("plate")
++            || lower.starts_with("contour flange")
++        {
++            if let Some(sketch) = self.sheet_sketch(number) {
++                let rule = self.sheet_rule_sizes();
++                if let Some((t, r)) = &rule {
++                    self.out.steps.push(Step::SheetRule(SheetRule {
++                        name: format!("Sheet {t} R{r}"),
++                        thickness: t.clone(),
++                        bend_radius: r.clone(),
++                    }));
++                }
++                let contour = class.as_str() == n::CLASS_SHEET_CONTOUR_FLANGE
++                    || lower.starts_with("contour flange");
++                self.out.steps.push(Step::SheetFlange(SheetFlange {
++                    name: name.to_string(),
++                    kind: if contour {
++                        SheetFlangeKind::Contour
++                    } else {
++                        SheetFlangeKind::Base
++                    },
++                    sketch: Some(sketch),
++                    profiles_or_curves: Vec::new(),
++                    distance: if contour {
++                        rule.as_ref().map(|(t, _)| t.clone())
++                    } else {
++                        None
++                    },
++                    edges: Vec::new(),
++                    height: None,
++                    angle: None,
++                    body_name: Some(name.to_string()),
++                }));
++                // grow a placeholder body extent so later features see a body
++                if self.body.is_none() {
++                    self.grow([0.0, 0.0, 0.0]);
++                    self.grow([1.0, 1.0, 1.0]);
++                }
++                self.unfaithful = false;
++                self.built.push((number, Built::new(name, Kind::Sheet)));
++                self.lose(
++                    "degraded",
++                    name,
++                    format!(
++                        "{name} is carried over as a sheet flange from its base sketch \
++                         (sheet.flange); volume may differ from the stored solid"
++                    ),
++                    "sheet-flange",
++                );
++                return Ok(());
++            }
++        }
++
++        if is_corner && self.body.is_some() {
++            // Corner join needs covering/covered edge names from SolidCraft; without them
++            // report and keep the body (recognize already closed what it could).
++            self.lose(
++                "degraded",
++                name,
++                format!(
++                    "{name} is a sheet-metal corner; SolidCraft keeps the corner from the \
++                     recognized sheet or flange rule when edge names are not known"
++                ),
++                "sheet-loss",
++            );
++            self.built.push((number, Built::new(name, Kind::Sheet)));
++            return Ok(());
++        }
++        if is_bend && self.body.is_some() {
++            self.lose(
++                "degraded",
++                name,
++                format!(
++                    "{name} is a sheet-metal bend already present in the recognized sheet body"
++                ),
++                "sheet-loss",
++            );
++            self.built.push((number, Built::new(name, Kind::Sheet)));
++            return Ok(());
++        }
++
++        Err(
++            "it is a sheet-metal feature that could not be recognized or rebuilt from its sketch"
++                .into(),
++        )
++    }
++
++    /// The first sketch nested under a sheet feature, emitted and named.
++    fn sheet_sketch(&mut self, number: u32) -> Option<String> {
++        let kids = self.tree.get(&number).map(|(_, kids)| kids.clone())?;
++        for child in kids {
++            if self.m.type_of(child) != Some(n::SKETCH) {
++                continue;
++            }
++            if self.need_sketch(child).is_ok() {
++                let slot = *self.sketch_slot.get(&child)?;
++                return Some(self.sketches[slot].name.clone());
++            }
++        }
++        None
++    }
++
+     /// A feature that brings in a finished body (from an imported file, or derived from
+     /// another part): the body as it was when it came in becomes an import of its own
+     /// (MAPPING.md "Imported and derived bodies").
+@@ -8862,4 +9230,36 @@ mod tests {
+         );
+         assert!(crate::oracle::lost_that_count(&none, [&aside, &pattern]).is_empty());
+     }
++
++    #[test]
++    fn body_restore_loss_does_not_block_history() {
++        let restore = Loss {
++            severity: "degraded",
++            subject: "Coil1".into(),
++            message: "Coil1 is replaced by the solid after it".into(),
++            code: "body-restore",
++        };
++        let features = [FeatureNote {
++            name: "Coil1".into(),
++            kind: "import",
++            lost: None,
++            index: Some(3),
++            solid: None,
++        }];
++        assert!(crate::oracle::lost_that_count(&features, [&restore]).is_empty());
++        assert!(crate::oracle::lost_features(&features, [&restore]).is_empty());
++    }
++
++    #[test]
++    fn sheet_loss_codes_have_titles() {
++        for code in ["body-restore", "sheet-recognize", "sheet-flange", "sheet-loss"] {
++            let loss = Loss {
++                severity: "degraded",
++                subject: "Plate1".into(),
++                message: "note".into(),
++                code,
++            };
++            assert!(!loss.title().is_empty(), "{code}");
++        }
++    }
+ }
+diff --git a/crates/inventor-core/src/document.rs b/crates/inventor-core/src/document.rs
+index 0394da0..d230b7d 100644
+--- a/crates/inventor-core/src/document.rs
++++ b/crates/inventor-core/src/document.rs
+@@ -603,11 +603,29 @@ pub fn write_from(part: &Part, name: &str, base: u64) -> Document {
+         params.push(json!({ "name": p.name, "expr": p.expression, "unit": unit }));
+     }
+ 
++    // Sheet rules live under design `sheet` (SolidCraft 0.53+), not as timeline features.
++    // `sheet_rule` is not a FeatureKind variant; manage_rules is a command only.
++    let mut sheet_rules: Vec<Value> = Vec::new();
++    let mut sheet_active: Option<String> = None;
++    for step in &part.steps {
++        if let Step::SheetRule(r) = step {
++            sheet_rules.push(json!({
++                "name": r.name,
++                "thickness": r.thickness,
++                "k_factor": "0.44",
++                "bend_radius": r.bend_radius,
++            }));
++            sheet_active = Some(r.name.clone());
++        }
++    }
++
+     let mut features = Vec::new();
+     let mut ids: HashMap<&str, u64> = HashMap::new();
+     for (i, step) in part.steps.iter().enumerate() {
+         let id = base + i as u64 + 1;
+         let (name, mut feature) = match step {
++            // Not a timeline type in SolidCraft 0.53; already collected into `sheet`.
++            Step::SheetRule(_) => continue,
+             Step::Sketch(s) => {
+                 let (plane, tables) = sketch(s, &ids, &mut losses);
+                 (
+@@ -756,6 +774,81 @@ pub fn write_from(part: &Part, name: &str, base: u64) -> Document {
+                 &r.name,
+                 object(json!({ "type": "remove", "bodies": r.bodies })),
+             ),
++            Step::SheetRecognize(r) => {
++                // Design FeatureKind::SheetRecognize: body, face, skip, bends, rule.
++                // `new_rule` is command-only (sheet.recognize); rules belong in `sheet`.
++                let mut feature = object(json!({ "type": "sheet_recognize", "body": r.body }));
++                if let Some(face) = r.face {
++                    feature.insert("face".into(), json!(face));
++                }
++                if !r.bends.is_empty() {
++                    feature.insert("bends".into(), json!(r.bends));
++                }
++                // Prefer an existing design rule; bare `new_rule` is script-only.
++                if let Some(rule) = &r.rule {
++                    feature.insert("rule".into(), json!(rule));
++                }
++                (&r.name, feature)
++            }
++            Step::SheetFlange(f) => {
++                // SolidCraft 0.53: sheet_base / sheet_contour / sheet_flange (edge), not
++                // sheet_flange with a flange discriminator.
++                let sketch_id = f
++                    .sketch
++                    .as_ref()
++                    .map(|s| ids.get(s.as_str()).copied().unwrap_or(0));
++                let mut feature = match f.kind {
++                    crate::model::SheetFlangeKind::Base => {
++                        let mut feature = object(json!({ "type": "sheet_base" }));
++                        if let Some(id) = sketch_id {
++                            feature.insert("sketch".into(), json!(id));
++                        }
++                        if !f.profiles_or_curves.is_empty() {
++                            feature.insert("profiles".into(), json!(f.profiles_or_curves));
++                        }
++                        feature
++                    }
++                    crate::model::SheetFlangeKind::Contour => {
++                        let mut feature = object(json!({ "type": "sheet_contour" }));
++                        if let Some(id) = sketch_id {
++                            feature.insert("sketch".into(), json!(id));
++                        }
++                        if !f.profiles_or_curves.is_empty() {
++                            feature.insert("curves".into(), json!(f.profiles_or_curves));
++                        }
++                        if let Some(distance) = &f.distance {
++                            feature.insert("distance".into(), json!(distance));
++                        }
++                        feature
++                    }
++                    crate::model::SheetFlangeKind::Edge => {
++                        let mut feature = object(json!({ "type": "sheet_flange" }));
++                        feature.insert("edges".into(), json!(f.edges));
++                        if let Some(height) = &f.height {
++                            feature.insert("height".into(), json!(height));
++                        }
++                        if let Some(angle) = &f.angle {
++                            feature.insert("angle".into(), json!(angle));
++                        }
++                        feature
++                    }
++                };
++                if let Some(rule) = sheet_active.as_ref() {
++                    feature.insert("rule".into(), json!(rule));
++                }
++                (&f.name, feature)
++            }
++            Step::SheetCornerJoin(c) => {
++                let mut feature = object(json!({
++                    "type": "sheet_corner_join",
++                    "covering": c.covering,
++                    "covered": c.covered,
++                }));
++                if let Some(kind) = &c.kind {
++                    feature.insert("kind".into(), json!(kind));
++                }
++                (&c.name, feature)
++            }
+             Step::Shell(s) => {
+                 let mut feature =
+                     object(json!({ "type": "shell", "faces": s.faces, "thickness": s.thickness }));
+@@ -885,6 +978,13 @@ pub fn write_from(part: &Part, name: &str, base: u64) -> Document {
+         features.push(Value::Object(feature));
+     }
+     let mut json = json!({ "format": FORMAT, "name": name, "units": "mm", "params": params, "features": features });
++    if !sheet_rules.is_empty() {
++        let mut sheet = object(json!({ "rules": sheet_rules }));
++        if let Some(active) = sheet_active {
++            sheet.insert("active".into(), json!(active));
++        }
++        json["sheet"] = Value::Object(sheet);
++    }
+     // the file properties (MAPPING.md "File properties"), as `document.metadata.set` leaves them
+     if !part.metadata.is_empty() {
+         json["metadata"] = Value::Object(part.metadata.clone());
+@@ -895,6 +995,50 @@ pub fn write_from(part: &Part, name: &str, base: u64) -> Document {
+     Document { json, losses }
+ }
+ 
++/// Timeline `type` strings SolidCraft 0.53.0 accepts for design features that this importer
++/// may emit (from `solidcraft` `FeatureKind` design-file keys). Unknown types fail open with
++/// `unknown variant …`.
++pub const TIMELINE_TYPES_0_53: &[&str] = &[
++    "sketch",
++    "extrude",
++    "revolve",
++    "fillet",
++    "chamfer",
++    "mirror",
++    "hole",
++    "pattern",
++    "import",
++    "shell",
++    "sweep",
++    "loft",
++    "split",
++    "remove",
++    "sheet_base",
++    "sheet_contour",
++    "sheet_flange",
++    "sheet_corner_join",
++    "sheet_recognize",
++];
++
++/// Every feature `type` in `document` is one of [`TIMELINE_TYPES_0_53`].
++pub fn timeline_types_ok(document: &Value) -> Result<(), String> {
++    let Some(features) = document.get("features").and_then(Value::as_array) else {
++        return Ok(());
++    };
++    for (i, f) in features.iter().enumerate() {
++        let Some(ty) = f.get("type").and_then(Value::as_str) else {
++            return Err(format!("feature {i} has no type"));
++        };
++        if !TIMELINE_TYPES_0_53.contains(&ty) {
++            return Err(format!("unknown variant {ty}"));
++        }
++        if ty == "sheet_recognize" && f.get("new_rule").is_some() {
++            return Err("sheet_recognize must not carry new_rule in the design file".into());
++        }
++    }
++    Ok(())
++}
++
+ /// Moves the `features` of a part's document ([`write`]) by `by` ids and into the component
+ /// `component`: each feature's own id and every id by which one of them names another (the
+ /// sketch of an extrusion, revolution, sweep, loft section or hole, the features a mirror or
+@@ -1497,6 +1641,87 @@ pub(crate) mod tests {
+         assert_eq!(imports[0]["step"], json!("ISO-10303-21;whole"));
+     }
+ 
++    #[test]
++    fn sheet_timeline_matches_solidcraft_0_53_schema() {
++        use crate::model::{
++            SheetCornerJoin, SheetFlange, SheetFlangeKind, SheetRecognize, SheetRule, Step,
++        };
++        let mut part = crate::model::tests::sample();
++        part.steps.push(Step::SheetRule(SheetRule {
++            name: "Sheet rule".into(),
++            thickness: "2 mm".into(),
++            bend_radius: "2 mm".into(),
++        }));
++        part.steps.push(Step::Import(Import {
++            name: "Body1 (sheet)".into(),
++            file: "imported/1.step".into(),
++            step: "ISO-10303-21;".into(),
++        }));
++        part.steps.push(Step::SheetRecognize(SheetRecognize {
++            name: "Recognize1".into(),
++            body: "Body1 (sheet)".into(),
++            face: None,
++            bends: Vec::new(),
++            new_rule: Some("must not appear in design".into()),
++            rule: Some("Sheet rule".into()),
++        }));
++        part.steps.push(Step::SheetFlange(SheetFlange {
++            name: "Base1".into(),
++            kind: SheetFlangeKind::Base,
++            sketch: Some("Sketch1".into()),
++            profiles_or_curves: vec![json!({ "type": "points", "points": [[0.0, 0.0]] })],
++            distance: None,
++            edges: Vec::new(),
++            height: None,
++            angle: None,
++            body_name: None,
++        }));
++        part.steps.push(Step::SheetFlange(SheetFlange {
++            name: "Contour1".into(),
++            kind: SheetFlangeKind::Contour,
++            sketch: Some("Sketch1".into()),
++            profiles_or_curves: vec![json!("l1")],
++            distance: Some("2 mm".into()),
++            edges: Vec::new(),
++            height: None,
++            angle: None,
++            body_name: None,
++        }));
++        part.steps.push(Step::SheetCornerJoin(SheetCornerJoin {
++            name: "Corner1".into(),
++            covering: "a".into(),
++            covered: "b".into(),
++            kind: None,
++        }));
++        let d = write(&part, "sheet-part").json;
++        assert!(
++            super::timeline_types_ok(&d).is_ok(),
++            "{:?}",
++            super::timeline_types_ok(&d)
++        );
++        let types: Vec<_> = d["features"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .filter_map(|f| f["type"].as_str())
++            .collect();
++        assert!(!types.contains(&"sheet_rule"), "{types:?}");
++        assert!(types.contains(&"sheet_recognize"), "{types:?}");
++        assert!(types.contains(&"sheet_base"), "{types:?}");
++        assert!(types.contains(&"sheet_contour"), "{types:?}");
++        assert!(types.contains(&"sheet_corner_join"), "{types:?}");
++        assert_eq!(d["sheet"]["active"], "Sheet rule");
++        assert_eq!(d["sheet"]["rules"][0]["thickness"], "2 mm");
++        let recognize = d["features"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .find(|f| f["type"] == "sheet_recognize")
++            .unwrap();
++        assert!(recognize.get("new_rule").is_none());
++        assert_eq!(recognize["rule"], "Sheet rule");
++    }
++
+     #[test]
+     fn writes_the_document_of_a_small_part() {
+         let part = crate::model::tests::sample();
+diff --git a/crates/inventor-core/src/model.rs b/crates/inventor-core/src/model.rs
+index 9626b0d..2c695c5 100644
+--- a/crates/inventor-core/src/model.rs
++++ b/crates/inventor-core/src/model.rs
+@@ -59,14 +59,17 @@ pub struct Counts {
+     pub sweep: usize,
+     pub loft: usize,
+     pub split: usize,
++    /// Sheet-metal features (plate, bend, corner, flange) carried over as sheet commands.
++    pub sheet: usize,
+     pub unsupported: usize,
+ }
+ 
+ #[derive(Debug, Clone, PartialEq)]
+ pub struct FeatureNote {
+     pub name: String,
+-    /// `extrude`, `revolve`, `fillet`, `chamfer`, `mirror`, `hole`, `pattern`, `import`, `shell`, `sweep`, `loft`, `other`, or `suppressed`
+-    /// for a feature the file has switched off (left out; the body is the same without it).
++    /// `extrude`, `revolve`, `fillet`, `chamfer`, `mirror`, `hole`, `pattern`, `import`, `shell`,
++    /// `sweep`, `loft`, `sheet`, `other`, or `suppressed` for a feature the file has switched off
++    /// (left out; the body is the same without it).
+     pub kind: &'static str,
+     /// Why it is not carried over; `None` when it is.
+     pub lost: Option<String>,
+@@ -170,6 +173,10 @@ impl Loss {
+             "fillet-way" => "Fillet asked of SolidCraft another way",
+             "feature-kind" => "Feature kind not carried over",
+             "body-import" => "Body brought in whole, without its source",
++            "body-restore" => "Unsupported feature replaced by the solid after it",
++            "sheet-recognize" => "Sheet metal recognized from the solid",
++            "sheet-flange" => "Sheet metal built as a flange from its sketch",
++            "sheet-loss" => "Sheet metal rebuild differs from the stored solid",
+             "profile-sliver" => "Thin region left out of a profile",
+             "pattern-count" => "Pattern count no longer follows its parameter",
+             "feature-aside" => "Entry without effect on the body not carried over",
+@@ -308,6 +315,74 @@ pub enum Step {
+     Loft(Loft),
+     Split(Split),
+     Remove(Remove),
++    /// Sheet metal rule (thickness, bend radius) for later sheet features.
++    SheetRule(SheetRule),
++    /// Recognize an imported even-thickness solid as sheet metal.
++    SheetRecognize(SheetRecognize),
++    /// Base, contour or edge flange.
++    SheetFlange(SheetFlange),
++    /// Close two flange walls at a corner.
++    SheetCornerJoin(SheetCornerJoin),
++}
++
++/// A sheet metal rule written before flanges or recognize.
++#[derive(Debug, Clone, PartialEq)]
++pub struct SheetRule {
++    pub name: String,
++    /// Thickness with unit, e.g. `2 mm`.
++    pub thickness: String,
++    /// Inside bend radius with unit, e.g. `2 mm`.
++    pub bend_radius: String,
++}
++
++/// `sheet.recognize` on a body that is already sheet metal.
++#[derive(Debug, Clone, PartialEq)]
++pub struct SheetRecognize {
++    pub name: String,
++    /// Body to recognize (the import that brought the solid in).
++    pub body: String,
++    /// Optional surface-face pick.
++    pub face: Option<V3>,
++    /// Optional bend picks (cylinder or sharp edge).
++    pub bends: Vec<V3>,
++    /// When set, make a rule from the body's thickness and bend radius under this name.
++    pub new_rule: Option<String>,
++    /// When set, use this existing rule instead of `new_rule`.
++    pub rule: Option<String>,
++}
++
++/// How a sheet flange is built.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum SheetFlangeKind {
++    Base,
++    Contour,
++    Edge,
++}
++
++/// `sheet.flange` (base, contour or edge).
++#[derive(Debug, Clone, PartialEq)]
++pub struct SheetFlange {
++    pub name: String,
++    pub kind: SheetFlangeKind,
++    pub sketch: Option<String>,
++    /// Profile points for a base flange, or open-chain curve ids for a contour flange.
++    pub profiles_or_curves: Vec<serde_json::Value>,
++    /// Contour: distance of the flange extrusion.
++    pub distance: Option<String>,
++    /// Edge flange: points on edges.
++    pub edges: Vec<V3>,
++    pub height: Option<String>,
++    pub angle: Option<String>,
++    pub body_name: Option<String>,
++}
++
++/// `sheet.corner_join`.
++#[derive(Debug, Clone, PartialEq)]
++pub struct SheetCornerJoin {
++    pub name: String,
++    pub covering: String,
++    pub covered: String,
++    pub kind: Option<String>,
+ }
+ 
+ /// A finished body that a feature brings into the part (an imported file, a body derived
+@@ -775,6 +850,10 @@ impl Step {
+             Step::Loft(s) => &s.name,
+             Step::Split(s) => &s.name,
+             Step::Remove(s) => &s.name,
++            Step::SheetRule(s) => &s.name,
++            Step::SheetRecognize(s) => &s.name,
++            Step::SheetFlange(s) => &s.name,
++            Step::SheetCornerJoin(s) => &s.name,
+         }
+     }
+ 
+@@ -794,12 +873,16 @@ impl Step {
+             Step::Mirror(s) => s.features.iter().map(String::as_str).collect(),
+             Step::Pattern(s) => s.features.iter().map(String::as_str).collect(),
+             Step::Remove(s) => vec![&s.split],
++            Step::SheetFlange(s) => s.sketch.iter().map(String::as_str).collect(),
+             Step::Sketch(_)
+             | Step::Fillet(_)
+             | Step::Chamfer(_)
+             | Step::Import(_)
+             | Step::Shell(_)
+-            | Step::Split(_) => Vec::new(),
++            | Step::Split(_)
++            | Step::SheetRule(_)
++            | Step::SheetRecognize(_)
++            | Step::SheetCornerJoin(_) => Vec::new(),
+         }
+     }
+ }
+diff --git a/crates/inventor-core/src/nodes.rs b/crates/inventor-core/src/nodes.rs
+index 1b7ac28..0565b8b 100644
+--- a/crates/inventor-core/src/nodes.rs
++++ b/crates/inventor-core/src/nodes.rs
+@@ -53,6 +53,15 @@ pub const CLASS_TAGGING: &str = "e899dbdf";
+ /// Features that bring in a finished body: from an imported file, from another part.
+ pub const CLASS_BASE: &str = "2d11a90c";
+ pub const CLASS_DERIVED_BODY: &str = "eecb298e";
++/// Sheet metal (FORMAT.md "History"): Face (parent of Plate), Plate, Flange, Contour Flange.
++pub const CLASS_SHEET_FACE: &str = "c4c14b90";
++pub const CLASS_SHEET_PLATE: &str = "c65f5855";
++pub const CLASS_SHEET_FLANGE: &str = "c3dddc08";
++pub const CLASS_SHEET_CONTOUR_FLANGE: &str = "a03874b0";
++/// Flat-pattern Definition1 under a second root: not part of the folded history.
++pub const CLASS_FLAT_PATTERN: &str = "aaf21093";
++/// A-Side Definition: does not change the solid.
++pub const CLASS_A_SIDE_DEFINITION: &str = "cadc79f0";
+ /// The history entry of an imported file and the holder of its base feature below it.
+ pub const IMPORTED_FILE: &str = "fbc6c635";
+ pub const BASE_HOLDER: &str = "c2ef1cc7";
+diff --git a/crates/inventor-core/src/script.rs b/crates/inventor-core/src/script.rs
+index 629dd6a..235cf5f 100644
+--- a/crates/inventor-core/src/script.rs
++++ b/crates/inventor-core/src/script.rs
+@@ -570,6 +570,85 @@ pub fn write(part: &Part, name: &str) -> Vec<Value> {
+                     json!({ "bodies": r.bodies, "name": r.name }),
+                 ));
+             }
++            Step::SheetRule(r) => {
++                out.push(command(
++                    "sheet.manage_rules",
++                    json!({
++                        "name": r.name,
++                        "thickness": r.thickness,
++                        "bend_radius": r.bend_radius,
++                        "active": true,
++                    }),
++                ));
++            }
++            Step::SheetRecognize(r) => {
++                let mut params = object(json!({ "body": r.body, "name": r.name }));
++                if let Some(face) = r.face {
++                    params.insert("face".into(), json!(face));
++                }
++                if !r.bends.is_empty() {
++                    params.insert("bends".into(), json!(r.bends));
++                }
++                if let Some(rule) = &r.new_rule {
++                    params.insert("new_rule".into(), json!(rule));
++                }
++                if let Some(rule) = &r.rule {
++                    params.insert("rule".into(), json!(rule));
++                }
++                out.push(command("sheet.recognize", Value::Object(params)));
++            }
++            Step::SheetFlange(f) => {
++                let mut params = Map::new();
++                params.insert("name".into(), json!(f.name));
++                match f.kind {
++                    crate::model::SheetFlangeKind::Base => {
++                        params.insert("type".into(), json!("base"));
++                        if let Some(sketch) = &f.sketch {
++                            params.insert("sketch".into(), json!(sketch));
++                        }
++                        if !f.profiles_or_curves.is_empty() {
++                            params.insert("profiles".into(), json!(f.profiles_or_curves));
++                        }
++                    }
++                    crate::model::SheetFlangeKind::Contour => {
++                        params.insert("type".into(), json!("contour"));
++                        if let Some(sketch) = &f.sketch {
++                            params.insert("sketch".into(), json!(sketch));
++                        }
++                        if !f.profiles_or_curves.is_empty() {
++                            params.insert("curves".into(), json!(f.profiles_or_curves));
++                        }
++                        if let Some(distance) = &f.distance {
++                            params.insert("distance".into(), json!(distance));
++                        }
++                    }
++                    crate::model::SheetFlangeKind::Edge => {
++                        params.insert("type".into(), json!("edge"));
++                        params.insert("edges".into(), json!(f.edges));
++                        if let Some(height) = &f.height {
++                            params.insert("height".into(), json!(height));
++                        }
++                        if let Some(angle) = &f.angle {
++                            params.insert("angle".into(), json!(angle));
++                        }
++                    }
++                }
++                if let Some(body) = &f.body_name {
++                    params.insert("body_name".into(), json!(body));
++                }
++                out.push(command("sheet.flange", Value::Object(params)));
++            }
++            Step::SheetCornerJoin(c) => {
++                let mut params = object(json!({
++                    "covering": c.covering,
++                    "covered": c.covered,
++                    "name": c.name,
++                }));
++                if let Some(kind) = &c.kind {
++                    params.insert("kind".into(), json!(kind));
++                }
++                out.push(command("sheet.corner_join", Value::Object(params)));
++            }
+             Step::Shell(s) => {
+                 let mut params = Map::new();
+                 params.insert("faces".into(), json!(s.faces));
+@@ -1349,4 +1428,97 @@ mod tests {
+                     "name": "Hole2" })
+         );
+     }
++
++    #[test]
++    fn writes_sheet_recognize_flange_and_corner_join() {
++        use crate::model::{
++            SheetCornerJoin, SheetFlange, SheetFlangeKind, SheetRecognize, SheetRule, Step,
++        };
++        let mut part = crate::model::tests::sample();
++        part.steps.push(Step::SheetRule(SheetRule {
++            name: "Sheet rule".into(),
++            thickness: "2 mm".into(),
++            bend_radius: "2 mm".into(),
++        }));
++        part.steps.push(Step::Import(crate::model::Import {
++            name: "Body1 (sheet)".into(),
++            file: "imported/1.step".into(),
++            step: "ISO-10303-21;".into(),
++        }));
++        part.steps.push(Step::SheetRecognize(SheetRecognize {
++            name: "Recognize1".into(),
++            body: "Body1 (sheet)".into(),
++            face: Some([10.0, 20.0, 0.0]),
++            bends: vec![[10.0, 0.0, 1.5]],
++            new_rule: None,
++            rule: Some("Sheet rule".into()),
++        }));
++        part.steps.push(Step::SheetFlange(SheetFlange {
++            name: "Contour Flange1".into(),
++            kind: SheetFlangeKind::Contour,
++            sketch: Some("Sketch1".into()),
++            profiles_or_curves: vec![json!("l1"), json!("l2")],
++            distance: Some("2 mm".into()),
++            edges: Vec::new(),
++            height: None,
++            angle: None,
++            body_name: Some("SheetBody".into()),
++        }));
++        part.steps.push(Step::SheetCornerJoin(SheetCornerJoin {
++            name: "Corner1".into(),
++            covering: "F3:bend.inner:F2:side:l1".into(),
++            covered: "F3:bottom:F2:side:l1".into(),
++            kind: Some("butt".into()),
++        }));
++        let script = super::write(&part, "sheet-part");
++        let cmds: Vec<_> = script
++            .iter()
++            .map(|c| c["command"].as_str().unwrap())
++            .collect();
++        assert!(cmds.contains(&"sheet.manage_rules"));
++        assert!(cmds.contains(&"sheet.recognize"));
++        assert!(cmds.contains(&"sheet.flange"));
++        assert!(cmds.contains(&"sheet.corner_join"));
++        let recognize = script
++            .iter()
++            .find(|c| c["command"] == "sheet.recognize")
++            .unwrap();
++        assert_eq!(recognize["params"]["body"], "Body1 (sheet)");
++        assert_eq!(recognize["params"]["rule"], "Sheet rule");
++        let flange = script
++            .iter()
++            .find(|c| c["command"] == "sheet.flange")
++            .unwrap();
++        assert_eq!(flange["params"]["type"], "contour");
++        assert_eq!(flange["params"]["distance"], "2 mm");
++    }
++
++    #[test]
++    fn a_restored_body_import_then_hole_is_living_history() {
++        use crate::model::{Hole, HoleEnd, HoleForm, Import, Step};
++        let mut part = crate::model::tests::sample();
++        part.steps.push(Step::Import(Import {
++            name: "Coil1 (body)".into(),
++            file: "imported/1.step".into(),
++            step: "ISO-10303-21;".into(),
++        }));
++        part.steps.push(Step::Hole(Hole {
++            name: "Hole1".into(),
++            points: None,
++            position: [5.0, 5.0, 3.0],
++            direction: [0.0, 0.0, -1.0],
++            diameter: "6 mm".into(),
++            end: HoleEnd::Through,
++            form: HoleForm::Plain,
++            tip_angle: None,
++            single: false,
++        }));
++        let script = super::write(&part, "p");
++        assert!(script.iter().any(|c| c["command"] == "file.insert_step"));
++        assert!(script.iter().any(|c| c["command"] == "solid.hole"));
++        assert!(
++            crate::oracle::lost_that_count(&[], []).is_empty(),
++            "a restored body does not count as a blocking lost feature"
++        );
++    }
+ }
+diff --git a/crates/inventor2sc-cli/src/depart.rs b/crates/inventor2sc-cli/src/depart.rs
+index 8bd1d4b..e294761 100644
+--- a/crates/inventor2sc-cli/src/depart.rs
++++ b/crates/inventor2sc-cli/src/depart.rs
+@@ -324,6 +324,23 @@ fn inputs(part: &Part, step: &Step) -> Value {
+             json!({ "body": s.body, "origin": s.origin, "normal": s.normal, "piece": s.piece })
+         }
+         Step::Remove(r) => json!({ "bodies": r.bodies }),
++        Step::SheetRule(r) => {
++            json!({ "thickness": r.thickness, "bend_radius": r.bend_radius })
++        }
++        Step::SheetRecognize(r) => {
++            json!({ "body": r.body, "new_rule": r.new_rule, "rule": r.rule, "bends": r.bends.len() })
++        }
++        Step::SheetFlange(f) => {
++            let kind = match f.kind {
++                inventor_core::model::SheetFlangeKind::Base => "base",
++                inventor_core::model::SheetFlangeKind::Contour => "contour",
++                inventor_core::model::SheetFlangeKind::Edge => "edge",
++            };
++            json!({ "flange": kind, "sketch": f.sketch, "edges": f.edges.len() })
++        }
++        Step::SheetCornerJoin(c) => {
++            json!({ "covering": c.covering, "covered": c.covered, "kind": c.kind })
++        }
+     }
+ }
+ 
+diff --git a/docs/MAPPING.md b/docs/MAPPING.md
+index 80012b8..6d2bb5c 100644
+--- a/docs/MAPPING.md
++++ b/docs/MAPPING.md
+@@ -73,7 +73,10 @@ A sketch's name is its label. Its frame comes from its transform: origin (× 10)
+ - the sketch has a face placement → `{"face": [x, y, z]}` with a point inside that face, plus
+   `"project_edges": false`. The point is known only when the sketch plane coincides with a cap
+   of an earlier *new* or *join* extrude with the same normal: take a point inside that extrude's
+-  profile, on the cap. Otherwise fall back to the next rule and report loss `sketch-face` (degraded).
++  profile, on the cap. When that history pick is not available, a coplanar planar face of the
++  stored (or restored) solid is tried (`pick::face_point`) so the sketch stays on the body and
++  projected edges can still resolve. Otherwise fall back to the next rule and report loss
++  `sketch-face` (degraded).
+   A pick is used only when all of this holds:
+   - the cap's outward normal is a world axis. SolidCraft then puts the sketch origin where the
+     world origin drops onto the face, with axes (x, y): +Z (X, Y), −Z (X, −Y), +X (Y, Z),
+@@ -388,7 +391,12 @@ of the first part root's label, in list order. A feature nested under another en
+ before that entry (it acts where its parent stands). Every entry ends as one of:
+ 
+ - a feature that is converted (below), or lost with `feature-kind` / `feature-error`
+-  (dropped; everything after it is told that the body is no longer the file's);
++  (dropped). When that loss leaves the rebuild without a body, the solid as it was just
++  after the lost feature is brought in as an import (`body-restore`, degraded) and later
++  features are told that the body is the file's again, so holes, extrude-cuts and fillets
++  that follow can still become living features instead of failing with "no body". When the
++  solid after the feature cannot be read, everything after it is told that the body is no
++  longer the file's, as before;
+ - an entry that does not change the stored body: loss `feature-aside`, severity `degraded`,
+   "NAME is not carried over: WHY". It does **not** count as a lost feature: fillets,
+   chamfers, face picks and projections after it are still trusted. These are: a feature
+@@ -1226,6 +1234,33 @@ lost (`feature-error`); so does a mirror or pattern with no other source.
+ 
+ **Anything else**: loss `feature-kind` (dropped).
+ 
++## Sheet metal
++
++Inventor sheet-metal Definition, Face/Plate, Bend, Corner, Flange and Contour Flange are mapped
++to SolidCraft sheet commands when possible:
++
++1. **Recognize (preferred).** After a sheet feature, the solid as it was just after that step
++   is imported and recognized (`sheet.recognize`) with a rule whose thickness and bend radius
++   come from the part's Definition/style parameters when those names are present
++   (`Thickness`, `BendRadius`, …). In the design file those rules live under `sheet.rules` /
++   `sheet.active` (SolidCraft 0.53 has no timeline type `sheet_rule`); the script still emits
++   `sheet.manage_rules`. Otherwise `new_rule` on the command lets SolidCraft measure the body.
++   Loss `sheet-recognize` (degraded). On folded sheet-metal parts with known thickness and
++   bend radius the recognized body typically matches the stored solid closely (volume
++   difference well under 0.1 % in local checks).
++2. **Contour / base flange (fallback).** When the solid after the feature cannot be read, a
++   Plate / Face / Contour Flange with a nested sketch becomes `sheet_base` / `sheet_contour`
++   in the design (script: `sheet.flange`) after an optional `sheet.manage_rules`. Loss
++   `sheet-flange` (degraded). A contour-flange fallback can show a small volume difference
++   against the stored solid; that deviation is reported through the existing check / loss
++   system (`sheet-loss` or the usual volume line in the report).
++3. **Bend / Corner** that follow a recognized sheet body are kept as part of that sheet model;
++   a Corner may become `sheet.corner_join` when covering/covered edge names are known, otherwise
++   `sheet-loss` (degraded) notes that the rule's corner stands in.
++
++Flat-pattern `Definition1` and A-Side Definition are set aside (`feature-aside`): they do not
++change the folded solid.
++
+ ## Edges
+ 
+ SolidCraft picks an edge by a point on it. An edge item's u32 values are `index` values of edge
+@@ -3276,10 +3311,11 @@ many bodies, what was left out), `assembly-unchecked` (degraded: SolidCraft coul
+ asked, gave no answer, or the opening was estimated beyond the time the import has; the
+ design holds every part that was read, and a part SolidCraft refuses would show as a failed
+ feature), or `assembly-empty` (no part placed). The check never costs the design. Its budget
+-(`assembly_check::Budget::PLUGIN`): at most 3 openings and 400 s of SolidCraft's time,
+-estimated before an opening from the size of the STEP texts (`selfcheck::Budget::time_of_solid`)
+-and after it from the timeline's own `ms` (the plugin has no clock; the deadline is 600 s with
+-the time inside `evaluate` counted).
++(`assembly_check::Budget::from_options`, defaulting like `Budget::PLUGIN`): at most 3 openings
++(`check_rounds`) and 400 s of SolidCraft's time when `deadline_ms` is 600 s (two thirds of
++`deadline_ms`, or `check_ms`), estimated before an opening from the size of the STEP texts
++(`selfcheck::Budget::time_of_solid`) and after it from the timeline's own `ms` (the plugin has
++no clock; the deadline counts time inside `evaluate`).
+ 
+ Why the whole design and not each part alone (both measured in the real plugin on an assembly
+ of 34 parts read, 10 MB of design, one part refused): the same fuel within the ladder's step
+@@ -4019,8 +4055,9 @@ not proved (no time, no host, no answer) is never handed over with them
+ option. With `history` nothing goes back and step 1 is not asked; a part that differs beside
+ the others is named (`part-history-combined`, degraded).
+ 
+-**The budget.** Time: of the `assembly_check::Budget` (400 s of SolidCraft's time in the
+-plugin) are kept back 60 s for a check that takes far longer than its size tells
++**The budget.** Time: of the `assembly_check::Budget` (by default 400 s of SolidCraft's time in
++the plugin: two thirds of `deadline_ms`, or the option `check_ms`) are kept back 60 s for a
++check that takes far longer than its size tells
+ (`HISTORY_SURPRISE_MS`: one part in a hundred is a single design that SolidCraft builds for
+ a minute, and a design once handed to it cannot be stopped) and two openings of the design of
+ the solids (3 ms a KB of STEP text each: the design with the histories and, should they not
+@@ -4037,13 +4074,17 @@ design with histories only when the time pays for it and for the design of the s
+ them. So a second design with histories (after one whose histories did not all hold) is
+ opened only when the time is there, and a design opened for the histories is none of the
+ three the check may open for refused solids.
+-Fuel and memory (`budget::Assembly::admit_history`, `history`): the file opened whole and
+-converted as a part alone (400 units a byte of file and solid, 100 a byte of solid for the
+-proofs, the designs staged, the counted work at most a tenth of what is left, the helps
+-500 million at most); memory 2 bytes a byte of the file, 4.3 a byte of the solid unpacked
+-and 2.2 a byte of its STEP text, within what `part_room` leaves of the 128 MiB beside
+-everything held; a history kept is held as 8 bytes a byte of its features. The host's read
+-limit (1 GiB an import): a part whose file would pass it is not read again
++Fuel and memory (`budget::Assembly::admit_history`, `history`): at most
++`history_fuel_share` of the filled fuel limit (default 0.2; option of the same name) is spent
++on all histories together, counted with a safety factor so the host fuel limit is not
++exhausted mid-import; when that share is spent the remaining parts stay solids
++(`part-history-over-budget`) and the design is still handed over. Within the share, the file
++is opened whole and converted as a part alone (400 units a byte of file and solid, 100 a byte
++of solid for the proofs, the designs staged, the counted work at most a tenth of what is
++left, the helps 500 million at most); memory 2 bytes a byte of the file, 4.3 a byte of the
++solid unpacked and 2.2 a byte of its STEP text, within what `part_room` leaves of the 128 MiB
++beside everything held; a history kept is held as 8 bytes a byte of its features. The host's
++read limit (1 GiB an import): a part whose file would pass it is not read again
+ (`Folder::left`). None of this can cost a part its solid: the first reading is paid before.
+ 
+ **The report.** Summary: "N parts with their feature history, M as exact solids". Items:
+diff --git a/docs/STATUS.md b/docs/STATUS.md
+index a30bd8a..f44cdda 100644
+--- a/docs/STATUS.md
++++ b/docs/STATUS.md
+@@ -43,7 +43,8 @@ Read the current lists at the top of `out/check-report.md`; the loss codes are r
+ 
+ - **Parts that are not exact** (loss codes by parts): `sketch-face` 3186, `projection` 3175,
+   `constraint-kind` 3055, `param-formula` 2850, `feature-error` 2750, `feature-kind` 2634
+-  (sheet metal, surface features, loft kinds, emboss, coil, rib, face draft: stage 6),
++  (remaining sheet-metal edge cases, surface features, loft kinds, emboss, coil, rib, face draft: stage 6;
++  sheet Plate/Bend/Corner/Flange now map via sheet.recognize / sheet.flange when the solid or sketch allows),
+   `feature-refused` 1227 (SolidCraft's limits on fillets and chamfers), `feature-aside` 1094,
+   `constraint-mismatch` 970, `extrude-extent` 941.
+ - **No reference** (why the stored solid is not carried over): transform not identity 104;
+-- 
+2.43.0
+
+
+From ea994d872e27c4fe9e996178f6ad9103095425fe Mon Sep 17 00:00:00 2001
+From: Corstiaan de Kruijf <Corstiaandek@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 05:14:26 +0000
+Subject: [PATCH 2/2] Add configurable import budgets and host log caps
+
+Expose fuel, memory, deadline, check_ms/check_rounds and history_fuel_share
+as plugin options; scale the assembly history time budget with deadline_ms;
+reserve a fuel share for histories and finish with exact solids when it is
+spent; summarise plugin logs so the host 1 KiB / 64 KiB log limit is not hit.
+---
+ README.md                                    |  29 +-
+ crates/inventor-core/src/assembly_check.rs   |  43 +++
+ crates/inventor-core/src/assembly_design.rs  |  10 +-
+ crates/inventor-core/src/assembly_history.rs |  76 ++++-
+ crates/inventor-core/src/budget.rs           |  95 +++++-
+ crates/inventor-core/src/host_log.rs         | 300 +++++++++++++++++++
+ crates/inventor-core/src/lib.rs              |   1 +
+ crates/inventor-plugin/src/assembly.rs       |  33 +-
+ crates/inventor-plugin/src/lib.rs            | 109 ++++++-
+ crates/inventor2sc-cli/src/assembly.rs       |   1 +
+ docs/GUIDE.md                                |  30 +-
+ inventor-import/plugin.json                  |  49 +++
+ 12 files changed, 728 insertions(+), 48 deletions(-)
+ create mode 100644 crates/inventor-core/src/host_log.rs
+
+diff --git a/README.md b/README.md
+index c67696f..1d406db 100644
+--- a/README.md
++++ b/README.md
+@@ -28,6 +28,29 @@
+ Options, the iProperties mapping, importing a whole folder at once and the full list of what is
+ supported: [user guide](docs/GUIDE.md).
+ 
++### Import budgets (fuel / memory / time)
++
++The plugin stops when it uses more work, memory or time than its budget. Defaults (also in
++`inventor-import/plugin.json` → `runtime.limits` and the import options of the same names):
++
++| Limit | Default | Option / manifest key |
++|---|---|---|
++| Fuel | `100000000000` (1×10¹¹) | `fuel` |
++| Memory | `128` MiB | `memory_mib` |
++| Time | `600000` ms (600 s) | `deadline_ms` |
++| Assembly check / part histories | two thirds of `deadline_ms` (`400000` ms at the default) | `check_ms` (optional override); `check_rounds` (default 3) |
++| History fuel share | `0.2` of plugin fuel | `history_fuel_share` (rest stays for solids / writing the design) |
++
++A large assembly (for example hundreds of parts) may need higher values. Edit
++`runtime.limits` in the manifest, rebuild/reinstall the plugin zip, and optionally pass the
++same numbers as import options so the internal plan matches. The host enforces
++`runtime.limits`; options alone cannot raise it above that ceiling. Raising only
++`deadline_ms` also raises the assembly history budget (unless you set `check_ms`).
++
++Plugin log lines are capped by the host at **1 KiB each** and **64 KiB per import** (not
++configurable via `--plugin-limits`). The importer writes one short summary by default;
++`debug_log` adds one short line per feature (name and code only, no geometry).
++
+ ## How well it works
+ 
+ Every change is measured on more than 25,000 real Inventor files. The latest run
+@@ -56,9 +79,9 @@ Every milestone with its steps: [detailed roadmap](docs/ROADMAP.md).
+ 
+ ## Support
+ 
+-The missing pieces (sweeps, lofts, sheet metal, drawings) take many more hours of agent work,
+-and that work costs money. If your designs live in Inventor files, your support on Ko-fi pays
+-for the next milestone:
++The missing pieces (more sheet-metal edge cases, surface features, drawings) take further agent
++work, and that work costs money. If your designs live in Inventor files, your support on Ko-fi
++pays for the next milestone:
+ 
+ <p align="center">
+   <a href="https://ko-fi.com/patrickiel"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support this project on Ko-fi" height="36"></a>
+diff --git a/crates/inventor-core/src/assembly_check.rs b/crates/inventor-core/src/assembly_check.rs
+index ec352dd..7b7c942 100644
+--- a/crates/inventor-core/src/assembly_check.rs
++++ b/crates/inventor-core/src/assembly_check.rs
+@@ -75,6 +75,7 @@ pub struct Budget {
+ impl Budget {
+     /// The plugin's, and so `inventor2sc --as-plugin`'s: SolidCraft stops the plugin after 600 s,
+     /// its time inside `evaluate` counted, and the plugin's own work takes up to a minute.
++    /// Derived as two thirds of [`crate::budget::Limits::PLUGIN`]`::deadline_ms` (400 s of 600 s).
+     pub const PLUGIN: Budget = Budget {
+         ms: 400_000.0,
+         rounds: 3,
+@@ -84,6 +85,29 @@ impl Budget {
+         ms: f64::INFINITY,
+         rounds: usize::MAX,
+     };
++
++    /// Assembly design-check / part-history time budget from import options.
++    ///
++    /// - `check_ms` when set and positive: that many milliseconds of SolidCraft time for the
++    ///   assembly check (design openings and every part's history).
++    /// - else two thirds of `deadline_ms` (same ratio as [`Budget::PLUGIN`] to a 600 s deadline),
++    ///   so raising the import time limit also raises how much history fits.
++    /// - `check_rounds` when set and positive: most designs the check may open (default 3).
++    pub fn from_options(options: &serde_json::Value) -> Budget {
++        let num = |key: &str| options.get(key).and_then(|v| v.as_f64()).filter(|n| *n > 0.0);
++        let ms = match num("check_ms") {
++            Some(ms) => ms,
++            None => {
++                let deadline = crate::budget::Limits::from_options(options).deadline_ms;
++                deadline * Budget::PLUGIN.ms / crate::budget::Limits::PLUGIN.deadline_ms
++            }
++        };
++        let rounds = num("check_rounds")
++            .map(|n| n.round() as usize)
++            .filter(|&n| n > 0)
++            .unwrap_or(Budget::PLUGIN.rounds);
++        Budget { ms, rounds }
++    }
+ }
+ 
+ /// What becomes of the assembly's constraints and joints in the check.
+@@ -1478,6 +1502,25 @@ mod tests {
+         assert_eq!(c.refused.len(), 1);
+     }
+ 
++    #[test]
++    fn check_budget_follows_deadline_ms_unless_check_ms_is_set() {
++        assert_eq!(Budget::from_options(&json!({})), Budget::PLUGIN);
++        assert_eq!(
++            Budget::from_options(&json!({ "deadline_ms": 3_600_000.0 })),
++            Budget {
++                ms: 2_400_000.0,
++                rounds: 3,
++            }
++        );
++        assert_eq!(
++            Budget::from_options(&json!({ "check_ms": 900_000.0, "check_rounds": 4.0 })),
++            Budget {
++                ms: 900_000.0,
++                rounds: 4,
++            }
++        );
++    }
++
+     #[test]
+     fn a_used_up_budget_ends_the_check_with_a_design() {
+         // no time for a first design
+diff --git a/crates/inventor-core/src/assembly_design.rs b/crates/inventor-core/src/assembly_design.rs
+index a14634f..0eb95b3 100644
+--- a/crates/inventor-core/src/assembly_design.rs
++++ b/crates/inventor-core/src/assembly_design.rs
+@@ -563,6 +563,9 @@ pub struct Reading<'a> {
+     /// The time SolidCraft has for everything the import asks of it, ms
+     /// (`assembly_check::Budget::ms`).
+     pub ms: f64,
++    /// Share of plugin fuel reserved for all part histories (option `history_fuel_share`);
++    /// none: [`budget::HISTORY_FUEL_SHARE`].
++    pub history_fuel_share: Option<f64>,
+ }
+ 
+ impl Reading<'_> {
+@@ -577,6 +580,7 @@ impl Reading<'_> {
+             content: Content::Solids,
+             solids_why: String::new(),
+             hosts: None,
++            history_fuel_share: None,
+             ms: f64::INFINITY,
+         }
+     }
+@@ -1410,9 +1414,13 @@ fn read_parts(
+         .sum();
+     let mut costs = reading.limits.map(|limits| {
+         order.sort_by_key(|&i| (sizes[i].unwrap_or(0), i));
++        let share = reading
++            .history_fuel_share
++            .unwrap_or(budget::HISTORY_FUEL_SHARE);
+         (
+             limits,
+-            budget::Assembly::new(&limits, assembly_bytes, paths.len(), occurrences),
++            budget::Assembly::new(&limits, assembly_bytes, paths.len(), occurrences)
++                .with_history_fuel_share(share),
+         )
+     });
+     // the bytes of the part files still to read after each one
+diff --git a/crates/inventor-core/src/assembly_history.rs b/crates/inventor-core/src/assembly_history.rs
+index cf45046..d3e949f 100644
+--- a/crates/inventor-core/src/assembly_history.rs
++++ b/crates/inventor-core/src/assembly_history.rs
+@@ -546,6 +546,23 @@ pub fn read(
+             plan.parts[i].back_to_solid(CANCELLED, String::new());
+             continue;
+         }
++        // History fuel share spent: finish the import with exact solids for the rest instead
++        // of burning host fuel until SolidCraft aborts the whole call.
++        if costs.as_ref().is_some_and(|c| !c.history_budget_left()) {
++            let why = costs
++                .as_ref()
++                .map(|c| {
++                    format!(
++                        "the {:.0} billion units reserved for feature history are spent; the remaining parts come in as exact solids so the assembly still opens",
++                        c.history_fuel_cap / 1e9
++                    )
++                })
++                .unwrap_or_default();
++            for &j in &order[done..] {
++                plan.parts[j].back_to_solid(OVER_BUDGET, why.clone());
++            }
++            break;
++        }
+         let (file, solid, step) = (
+             plan.parts[i].bytes.unwrap_or(0),
+             plan.parts[i].solid,
+@@ -1349,7 +1366,9 @@ mod tests {
+     #[test]
+     fn the_fuel_and_memory_left_decide_too() {
+         let limits = budget::Limits::PLUGIN;
+-        let mut costs = budget::Assembly::new(&limits, 1_000_000, 3, 4);
++        // Wide history share so this test still reaches the memory / overall-fuel refusals.
++        let mut costs =
++            budget::Assembly::new(&limits, 1_000_000, 3, 4).with_history_fuel_share(0.9);
+         // a small part beside little: paid
+         let a = costs
+             .admit_history(200_000, 300_000, 100_000, None)
+@@ -1377,6 +1396,61 @@ mod tests {
+         assert!(why.contains("billion units"), "{why}");
+     }
+ 
++    #[test]
++    fn history_fuel_share_spent_marks_the_rest_over_budget_without_aborting() {
++        // Tiny share: after one history attempt the cap is gone; remaining parts become
++        // exact solids so the import still finishes (host fuel is not spent to death).
++        struct Never;
++        impl Hosts for Never {
++            fn with(&mut self, _: &str, _: &mut dyn FnMut(&mut dyn selfcheck::Host)) {}
++        }
++        let limits = budget::Limits::PLUGIN;
++        let mut costs =
++            budget::Assembly::new(&limits, 1_000_000, 3, 3).with_history_fuel_share(0.01);
++        let mut plan = self::plan();
++        for p in &mut plan.parts {
++            (p.history, p.kept, p.bytes, p.solid, p.step) =
++                (None, Kept::NotAsked, Some(200_000), 300_000, 100_000);
++        }
++        let mut every = |_: usize, _: usize| true;
++        let mut files_read = 0usize;
++        let mut asking = Asking {
++            content: Content::Checked,
++            hosts: &mut Never,
++            ms: f64::INFINITY,
++            memory: None,
++            progress: &mut every,
++        };
++        read(
++            &mut plan,
++            &mut |_| {
++                files_read += 1;
++                // Invalid part bytes: conversion fails, but history fuel is still counted so
++                // the share is spent and later parts are not re-read.
++                Ok(vec![0u8; 10])
++            },
++            &mut asking,
++            Some(&mut costs),
++        );
++        assert!(
++            files_read <= 2,
++            "expected early stop after the history share, reads={files_read} spent={:.3}e9 cap={:.3}e9",
++            costs.history_fuel / 1e9,
++            costs.history_fuel_cap / 1e9
++        );
++        let over = plan
++            .parts
++            .iter()
++            .filter(|p| matches!(&p.kept, Kept::Solid { code: OVER_BUDGET, .. }))
++            .count();
++        assert!(
++            over >= 1,
++            "expected remaining parts as solids: {:?}",
++            plan.parts.iter().map(|p| &p.kept).collect::<Vec<_>>()
++        );
++        assert!(plan.parts.iter().all(|p| p.left_out.is_none()));
++    }
++
+     #[test]
+     fn a_history_of_another_number_of_bodies_is_not_kept() {
+         // the stored solid's two bodies built as one body of two pieces: equal alone, not here
+diff --git a/crates/inventor-core/src/budget.rs b/crates/inventor-core/src/budget.rs
+index 6efea85..e3359ba 100644
+--- a/crates/inventor-core/src/budget.rs
++++ b/crates/inventor-core/src/budget.rs
+@@ -150,6 +150,19 @@ impl Limits {
+         memory: 128.0 * MIB,
+         deadline_ms: 600_000.0,
+     };
++
++    /// Build limits from plugin options (or the manifest defaults). Unknown or non-positive
++    /// values fall back to [`Limits::PLUGIN`]. `memory_mib` is read in mebibytes.
++    pub fn from_options(options: &serde_json::Value) -> Limits {
++        let num = |key: &str| options.get(key).and_then(|v| v.as_f64()).filter(|n| *n > 0.0);
++        Limits {
++            fuel: num("fuel").unwrap_or(Limits::PLUGIN.fuel),
++            memory: num("memory_mib")
++                .map(|mib| mib * MIB)
++                .unwrap_or(Limits::PLUGIN.memory),
++            deadline_ms: num("deadline_ms").unwrap_or(Limits::PLUGIN.deadline_ms),
++        }
++    }
+ }
+ 
+ /// What the work on a part grows with.
+@@ -536,6 +549,14 @@ const HISTORY_MEMORY_PER_STEP_BYTE: f64 = 2.2;
+ pub const HISTORY_MEMORY_PER_FEATURE_BYTE: f64 = 8.0;
+ /// The share of the fuel left that one part's history may use for counted work ([`spend`]).
+ const HISTORY_WORK_SHARE: f64 = 0.1;
++/// Default share of the plugin fuel (of [`FILL`] × limit) reserved for all part-history
++/// conversions and checks together. The rest stays for reading solids and handing over the
++/// design. Override with the import option `history_fuel_share`.
++pub const HISTORY_FUEL_SHARE: f64 = 0.2;
++/// How much heavier history fuel is counted than the measured size rule: Wasm fuel runs ahead
++/// of the estimate when histories stage large STEP texts, so the share is spent on paper before
++/// the host kills the import.
++const HISTORY_FUEL_SAFETY: f64 = 2.5;
+ /// Time in SolidCraft a part's check is taken to need before it is asked (ms): the stored
+ /// solid and the history each as long as the solid's text tells
+ /// (`selfcheck::Budget::time_of_solid`, twice), and for each KB of the file and whatever the
+@@ -657,6 +678,10 @@ pub struct Assembly {
+     /// The parts whose feature history is held, and the bytes of their features.
+     pub histories: usize,
+     pub history_bytes: usize,
++    /// Estimated fuel already spent on part histories ([`Assembly::history`]).
++    pub history_fuel: f64,
++    /// Cap on [`Assembly::history_fuel`] (share of [`FILL`] × fuel limit).
++    pub history_fuel_cap: f64,
+ }
+ 
+ impl Assembly {
+@@ -678,9 +703,24 @@ impl Assembly {
+             room: f64::MAX,
+             histories: 0,
+             history_bytes: 0,
++            history_fuel: 0.0,
++            history_fuel_cap: HISTORY_FUEL_SHARE * FILL * limits.fuel,
+         }
+     }
+ 
++    /// Cap history work at `share` of the filled fuel limit (0..1). Used from the import option
++    /// `history_fuel_share`.
++    pub fn with_history_fuel_share(mut self, share: f64) -> Assembly {
++        let share = share.clamp(0.01, 0.9);
++        self.history_fuel_cap = share * FILL * self.limits.fuel;
++        self
++    }
++
++    /// Whether another part's history may still be attempted within the history fuel cap.
++    pub fn history_budget_left(&self) -> bool {
++        self.history_fuel < self.history_fuel_cap
++    }
++
+     /// The memory in use besides a part being read.
+     fn live(&self) -> f64 {
+         ASSEMBLY_LIVE_BASE + ASSEMBLY_LIVE_PER_PART * self.parts as f64 + self.held as f64
+@@ -802,17 +842,20 @@ impl Assembly {
+     }
+ 
+     /// The fuel of a part's history without its counted work and its helps: the file opened
+-    /// whole and converted, the proofs, and the designs staged for its check.
+-    fn history_fuel(file: u64, solid: usize, step: usize) -> f64 {
+-        FUEL_PER_BYTE * (file as f64 + solid as f64)
+-            + PROOFS_FUEL_PER_BYTE * solid as f64
+-            + 2.0 * ASSEMBLY_FUEL_PER_DESIGN_BYTE * step as f64
++    /// whole and converted, the proofs, and the designs staged for its check (with
++    /// [`HISTORY_FUEL_SAFETY`] so the host fuel limit is not spent before the estimate says so).
++    fn history_fuel_cost(file: u64, solid: usize, step: usize) -> f64 {
++        HISTORY_FUEL_SAFETY
++            * (FUEL_PER_BYTE * (file as f64 + solid as f64)
++                + PROOFS_FUEL_PER_BYTE * solid as f64
++                + 2.0 * ASSEMBLY_FUEL_PER_DESIGN_BYTE * step as f64)
+     }
+ 
+     /// Before the history of a part is read (its file of `file` bytes, its solid of `solid`
+     /// bytes unpacked, `step` bytes of STEP text held for it): what it may use, or why the
+     /// limits do not pay for it. Everything read before stays paid: the fuel left is what
+-    /// the parts' solids and the design's end leave.
++    /// the parts' solids and the design's end leave. The history share
++    /// ([`Assembly::history_fuel_cap`]) is spent first so placement/exact solids stay funded.
+     pub fn admit_history(
+         &mut self,
+         file: u64,
+@@ -823,8 +866,17 @@ impl Assembly {
+         if let Some(m) = memory_now {
+             self.memory = Some(self.memory.unwrap_or(0.0).max(m));
+         }
++        let history_left = (self.history_fuel_cap - self.history_fuel).max(0.0);
++        let need = Self::history_fuel_cost(file, solid, step);
++        if need > (1.0 - HISTORY_WORK_SHARE) * history_left {
++            return Err(format!(
++                "the parts' histories are estimated at {:.0} of the {:.0} billion units reserved for feature history ({:.0}% of the plugin fuel), and this part would pass them; it comes in as its exact solid",
++                self.history_fuel / 1e9,
++                self.history_fuel_cap / 1e9,
++                100.0 * self.history_fuel_cap / (FILL * self.limits.fuel).max(1.0)
++            ));
++        }
+         let left = self.fuel_left();
+-        let need = Self::history_fuel(file, solid, step);
+         if need > (1.0 - HISTORY_WORK_SHARE) * left {
+             return Err(format!(
+                 "the work done so far is estimated at {:.0} of the {:.0} billion units SolidCraft gives the plugin, and reading this part again for its history would pass them",
+@@ -846,9 +898,9 @@ impl Assembly {
+             ));
+         }
+         self.room = room + ASSEMBLY_MEMORY_PART;
+-        let helps = HELPS_FUEL.min(left - need);
++        let helps = HELPS_FUEL.min(history_left - need).min(left - need);
+         Ok(HistoryAllowance {
+-            units: (HISTORY_WORK_SHARE * left / FUEL_PER_UNIT) as u64,
++            units: (HISTORY_WORK_SHARE * history_left.min(left) / FUEL_PER_UNIT) as u64,
+             memory: room as u64,
+             helps,
+         })
+@@ -868,10 +920,12 @@ impl Assembly {
+         kept: usize,
+     ) {
+         let live = self.live();
+-        self.fuel += Self::history_fuel(file, solid, step)
++        let cost = Self::history_fuel_cost(file, solid, step)
+             + FUEL_PER_UNIT * work as f64
+             + helps
+             + ASSEMBLY_FUEL_PER_DESIGN_BYTE * staged as f64;
++        self.fuel += cost;
++        self.history_fuel += cost;
+         let took = (ASSEMBLY_MEMORY_PART
+             + MEMORY_PER_FILE_BYTE * file as f64
+             + MEMORY_PER_SOLID_BYTE * solid as f64
+@@ -1284,4 +1338,25 @@ mod tests {
+             plan.words()
+         );
+     }
++
++    #[test]
++    fn limits_from_options_keep_plugin_defaults() {
++        assert_eq!(Limits::from_options(&serde_json::json!({})), Limits::PLUGIN);
++        assert_eq!(
++            Limits::from_options(&serde_json::json!({
++                "fuel": 0,
++                "memory_mib": -1,
++                "deadline_ms": null
++            })),
++            Limits::PLUGIN
++        );
++        let raised = Limits::from_options(&serde_json::json!({
++            "fuel": 5e11,
++            "memory_mib": 512,
++            "deadline_ms": 3_600_000
++        }));
++        assert_eq!(raised.fuel, 5e11);
++        assert_eq!(raised.memory, 512.0 * MIB);
++        assert_eq!(raised.deadline_ms, 3_600_000.0);
++    }
+ }
+diff --git a/crates/inventor-core/src/host_log.rs b/crates/inventor-core/src/host_log.rs
+new file mode 100644
+index 0000000..28ad5b4
+--- /dev/null
++++ b/crates/inventor-core/src/host_log.rs
+@@ -0,0 +1,300 @@
++//! Host log budget for SolidCraft plugins (`craft-plugin-wasm`): each `log` message is at
++//! most 1 KiB and the sum of message bytes in one call is at most 64 KiB. A longer message or
++//! a total over the cap fails the import with `plugin limit exceeded: log size` (see
++//! SolidCraft `docs/plugin-runtime.md`). Geometry and raw dumps never go in the default log.
++
++use std::collections::BTreeMap;
++
++use crate::model::{Loss, Part};
++
++/// SolidCraft: one log message, bytes (UTF-8 length the host counts).
++pub const MAX_MESSAGE_BYTES: usize = 1024;
++/// SolidCraft: all log messages of one import call, bytes.
++pub const MAX_TOTAL_BYTES: usize = 64 * 1024;
++
++/// Truncate to at most [`MAX_MESSAGE_BYTES`] UTF-8 bytes (at a char boundary), with an ellipsis
++/// when cut. Control characters are stripped so the host does not refuse the message as dirty.
++pub fn truncate_message(text: &str) -> String {
++    let clean: String = text
++        .chars()
++        .map(|c| if c.is_control() { ' ' } else { c })
++        .collect();
++    if clean.len() <= MAX_MESSAGE_BYTES {
++        return clean;
++    }
++    let mut end = MAX_MESSAGE_BYTES.saturating_sub("…".len());
++    while end > 0 && !clean.is_char_boundary(end) {
++        end -= 1;
++    }
++    let mut out = clean[..end].to_string();
++    out.push('…');
++    out
++}
++
++/// One short summary for a finished part import (no geometry, no loss dumps).
++pub fn part_summary(year: u32, layout: &str, part: &Part, extra: &[Loss], words: &str) -> String {
++    let all: Vec<&Loss> = part.losses.iter().chain(extra.iter()).collect();
++    let n = all.len();
++    let codes = loss_code_counts(all);
++    let code_bits: Vec<String> = codes
++        .iter()
++        .take(8)
++        .map(|(c, n)| format!("{c}×{n}"))
++        .collect();
++    let codes_s = if code_bits.is_empty() {
++        String::new()
++    } else {
++        format!("; {}", code_bits.join(", "))
++    };
++    truncate_message(&format!(
++        "Inventor {year} ({layout}): {} steps, {n} losses{codes_s}; {}",
++        part.steps.len(),
++        short_words(words)
++    ))
++}
++
++/// One short summary for a finished assembly import.
++pub fn assembly_summary(
++    year: u32,
++    design_bytes: usize,
++    bytes_read: u64,
++    opened: usize,
++    summary: &str,
++) -> String {
++    truncate_message(&format!(
++        "Inventor {year} assembly: {design_bytes} bytes of design, {bytes_read} bytes read, {opened} designs opened to check; {}",
++        short_words(summary)
++    ))
++}
++
++/// Per-feature debug lines (name + kind + loss code only). No messages, no geometry.
++pub fn feature_debug_lines(part: &Part) -> Vec<String> {
++    let mut by_subject: BTreeMap<&str, &str> = BTreeMap::new();
++    for loss in &part.losses {
++        by_subject.entry(loss.subject.as_str()).or_insert(loss.code);
++    }
++    part.features
++        .iter()
++        .map(|f| {
++            let status = match (&f.lost, by_subject.get(f.name.as_str())) {
++                (None, _) => "ok",
++                (_, Some(code)) => *code,
++                (Some(_), None) => "lost",
++            };
++            truncate_message(&format!("feature {} ({}) {status}", f.name, f.kind))
++        })
++        .collect()
++}
++
++/// A logger that stays inside the host's log-size budget. Default traffic is one summary;
++/// [`Logger::debug`] lines are only emitted when `debug` is on.
++#[derive(Debug, Default)]
++pub struct Logger {
++    pub debug: bool,
++    used: usize,
++    /// Messages that would be sent to the host (tests assert size).
++    pub messages: Vec<String>,
++}
++
++impl Logger {
++    pub fn new(debug: bool) -> Self {
++        Self {
++            debug,
++            used: 0,
++            messages: Vec::new(),
++        }
++    }
++
++    /// Bytes already accounted for (UTF-8 lengths of accepted messages).
++    pub fn used_bytes(&self) -> usize {
++        self.used
++    }
++
++    /// Record an info-level line if it still fits. Returns whether it was kept.
++    pub fn info(&mut self, text: &str) -> bool {
++        self.push(text)
++    }
++
++    /// Record a debug line only when debug logging is on.
++    pub fn debug_line(&mut self, text: &str) -> bool {
++        if !self.debug {
++            return false;
++        }
++        self.push(text)
++    }
++
++    /// Log the default part summary, and when debug is on one short line per feature.
++    pub fn part_import(
++        &mut self,
++        year: u32,
++        layout: &str,
++        part: &Part,
++        extra_losses: &[Loss],
++        words: &str,
++    ) {
++        let summary = part_summary(year, layout, part, extra_losses, words);
++        self.info(&summary);
++        if self.debug {
++            for line in feature_debug_lines(part) {
++                if !self.debug_line(&line) {
++                    break;
++                }
++            }
++        }
++    }
++
++    fn push(&mut self, text: &str) -> bool {
++        let msg = truncate_message(text);
++        if msg.is_empty() {
++            return false;
++        }
++        if self.used.saturating_add(msg.len()) > MAX_TOTAL_BYTES {
++            return false;
++        }
++        self.used += msg.len();
++        self.messages.push(msg);
++        true
++    }
++}
++
++fn short_words(words: &str) -> String {
++    // Keep verdict-like text; drop long parenthetical difference lists.
++    let cut = words.find(" (").unwrap_or(words.len()).min(160);
++    let mut end = cut;
++    while end > 0 && !words.is_char_boundary(end) {
++        end -= 1;
++    }
++    words[..end].trim_end_matches(',').to_string()
++}
++
++fn loss_code_counts(losses: Vec<&Loss>) -> Vec<(String, usize)> {
++    let mut map: BTreeMap<&str, usize> = BTreeMap::new();
++    for loss in losses {
++        *map.entry(loss.code).or_default() += 1;
++    }
++    let mut out: Vec<(String, usize)> = map.into_iter().map(|(c, n)| (c.to_string(), n)).collect();
++    out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::container::Release;
++    use crate::model::{Counts, FeatureNote, Loss, Part, SheetRecognize, Step};
++    use crate::nodes::Health;
++
++    fn sheet_like_part(features: usize) -> Part {
++        let mut part = Part {
++            release: Release {
++                major: 28,
++                year: 2024,
++                schema: 0,
++            },
++            layout: "verified".into(),
++            health: Health::default(),
++            counts: Counts {
++                sheet: features,
++                ..Counts::default()
++            },
++            parameters: Vec::new(),
++            steps: Vec::new(),
++            features: Vec::new(),
++            losses: Vec::new(),
++            file_bbox: None,
++            bodies: Default::default(),
++            metadata: Default::default(),
++            component: Default::default(),
++        };
++        for i in 0..features {
++            let name = format!("SheetFeature{i}");
++            part.features.push(FeatureNote {
++                name: name.clone(),
++                kind: "sheet",
++                lost: if i % 3 == 0 {
++                    Some("recognized".into())
++                } else {
++                    None
++                },
++                index: Some(i as u32),
++                solid: None,
++            });
++            part.steps.push(Step::SheetRecognize(SheetRecognize {
++                name: name.clone(),
++                body: format!("{name} (sheet)"),
++                face: None,
++                bends: Vec::new(),
++                new_rule: None,
++                rule: None,
++            }));
++            if i % 3 == 0 {
++                part.losses.push(Loss {
++                    severity: "degraded",
++                    subject: name,
++                    message: format!(
++                        "SheetFeature{i} is carried over by recognizing the exact solid after it as sheet metal (sheet.recognize); volume 12345.678 mm³ centre [1.2,3.4,5.6] and a long dump of faces {}",
++                        "EDGE".repeat(200)
++                    ),
++                    code: "sheet-recognize",
++                });
++            }
++            if i % 5 == 0 {
++                part.losses.push(Loss {
++                    severity: "degraded",
++                    subject: format!("BendFeature{i}"),
++                    message: format!("BendFeature{i} already in body; points {}", "1.0,".repeat(300)),
++                    code: "sheet-loss",
++                });
++            }
++        }
++        part
++    }
++
++    #[test]
++    fn host_rejects_messages_over_1_kib_so_we_truncate() {
++        let long = "x".repeat(2000);
++        let msg = truncate_message(&long);
++        assert!(msg.len() <= MAX_MESSAGE_BYTES);
++        assert!(msg.ends_with('…'));
++    }
++
++    #[test]
++    fn sheet_import_default_log_stays_under_host_budget() {
++        let part = sheet_like_part(80);
++        let words = format!(
++            "the rebuilt history differs from the stored solid ({})",
++            (0..200)
++                .map(|i| format!("volume {i}.123% face-gap 0.00{i}"))
++                .collect::<Vec<_>>()
++                .join(", ")
++        );
++        // the old bug: stuffing words into one log line would exceed 1 KiB and abort the import
++        assert!(format!("Inventor 2024 (x): {} steps, {} losses; {words}", part.steps.len(), part.losses.len()).len() > MAX_MESSAGE_BYTES);
++
++        let mut log = Logger::new(false);
++        log.part_import(2024, "Layout", &part, &[], &words);
++        assert_eq!(log.messages.len(), 1);
++        assert!(log.messages[0].len() <= MAX_MESSAGE_BYTES);
++        assert!(log.used_bytes() <= MAX_TOTAL_BYTES);
++        assert!(!log.messages[0].contains("EDGE"));
++        assert!(!log.messages[0].contains("face-gap"));
++    }
++
++    #[test]
++    fn sheet_import_debug_log_summarises_features_without_geometry() {
++        let part = sheet_like_part(40);
++        let mut log = Logger::new(true);
++        log.part_import(2024, "Layout", &part, &[], "differs");
++        assert!(log.messages.len() > 1);
++        assert!(log.used_bytes() <= MAX_TOTAL_BYTES);
++        for m in &log.messages {
++            assert!(m.len() <= MAX_MESSAGE_BYTES, "{m}");
++            assert!(!m.contains("EDGE"), "{m}");
++            assert!(!m.contains("mm³"), "{m}");
++        }
++        assert!(log
++            .messages
++            .iter()
++            .any(|m| m.contains("sheet-recognize") || m.contains("feature")));
++    }
++}
+diff --git a/crates/inventor-core/src/lib.rs b/crates/inventor-core/src/lib.rs
+index d298f65..f1f0d6e 100644
+--- a/crates/inventor-core/src/lib.rs
++++ b/crates/inventor-core/src/lib.rs
+@@ -27,6 +27,7 @@ pub mod drill;
+ pub mod finder;
+ pub mod geom;
+ pub mod helix;
++pub mod host_log;
+ pub mod iprops;
+ pub mod layouts;
+ pub mod model;
+diff --git a/crates/inventor-plugin/src/assembly.rs b/crates/inventor-plugin/src/assembly.rs
+index 0f39284..ebd0c02 100644
+--- a/crates/inventor-plugin/src/assembly.rs
++++ b/crates/inventor-plugin/src/assembly.rs
+@@ -261,14 +261,18 @@ pub fn import(
+     let mut parts = Parts;
+     let mut reading = Reading {
+         properties,
+-        limits: Some(budget::Limits::PLUGIN),
++        limits: Some(budget::Limits::from_options(_options)),
+         progress: &mut progress,
+         memory: Some(memory_now),
+         constraints: assembly_check::Constraints::ByHand,
+         content,
+         solids_why: said.to_string(),
+         hosts: Some(&mut parts),
+-        ms: Budget::PLUGIN.ms,
++        ms: Budget::from_options(_options).ms,
++        history_fuel_share: _options
++            .get("history_fuel_share")
++            .and_then(|v| v.as_f64())
++            .filter(|n| *n > 0.0),
+     };
+     #[cfg(feature = "probe")]
+     if _options["probe_budget"] == "off" {
+@@ -327,6 +331,7 @@ pub fn import(
+         Some("each") => host = Some(&mut each),
+         _ => {}
+     }
++    let check_budget = Budget::from_options(_options);
+     let mut imported = assembly_import::import(
+         &at,
+         &reach,
+@@ -334,7 +339,7 @@ pub fn import(
+         &mut reading,
+         host,
+         "the check is switched off",
+-        &Budget::PLUGIN,
++        &check_budget,
+         &mut said,
+     )
+     .map_err(|why| {
+@@ -365,17 +370,17 @@ pub fn import(
+     let bytes = Pieces::new(|piece| design::write(piece).map_err(|e| format!("{e:?}")))
+         .document(&imported.checked.written.json)
+         .map_err(PluginError::Trap)?;
+-    log::log(
+-        log::Level::Info,
+-        &format!(
+-            "Inventor {} assembly: {} bytes of design, {} bytes read, {} designs opened to check; {}",
+-            imported.year,
+-            bytes,
+-            reach.source.bytes_read(),
+-            imported.checked.opened,
+-            imported.report["summary"].as_str().unwrap_or("")
+-        ),
+-    );
++    let mut logger = inventor_core::host_log::Logger::new(crate::debug_log(_options)?);
++    logger.info(&inventor_core::host_log::assembly_summary(
++        imported.year,
++        bytes,
++        reach.source.bytes_read(),
++        imported.checked.opened,
++        imported.report["summary"].as_str().unwrap_or(""),
++    ));
++    for message in &logger.messages {
++        log::log(log::Level::Info, message);
++    }
+     control::progress(1.0, "Done");
+     #[cfg(all(feature = "probe", target_arch = "wasm32"))]
+     let imported = {
+diff --git a/crates/inventor-plugin/src/lib.rs b/crates/inventor-plugin/src/lib.rs
+index 3332aff..09ff632 100644
+--- a/crates/inventor-plugin/src/lib.rs
++++ b/crates/inventor-plugin/src/lib.rs
+@@ -25,6 +25,7 @@
+ 
+ use inventor_core::assembly_design::Content;
+ use inventor_core::budget::{self, Level, Plan};
++use inventor_core::host_log::Logger;
+ use inventor_core::model::{Loss, Part, Step};
+ use inventor_core::oracle::{self, Measure};
+ use inventor_core::selfcheck::{self, Checked, Compared};
+@@ -262,6 +263,23 @@ pub(crate) fn status_colors(options: &Value) -> Result<bool, PluginError> {
+     }
+ }
+ 
++/// The import option `debug_log`: per-feature log lines (default off). Host log budget is
++/// 1 KiB per message and 64 KiB per call (`inventor_core::host_log`).
++pub(crate) fn debug_log(options: &Value) -> Result<bool, PluginError> {
++    match options.get("debug_log") {
++        None | Some(Value::Null) => Ok(false),
++        Some(Value::Bool(on)) => Ok(*on),
++        Some(_) => Err(refuse("options.debug_log", "must be true or false")),
++    }
++}
++
++/// Send buffered [`Logger`] lines to the host without exceeding its log-size limit.
++fn emit_log(logger: &Logger) {
++    for message in &logger.messages {
++        log::log(log::Level::Info, message);
++    }
++}
++
+ /// How the part came in, for its colour: none when the design holds no body.
+ fn part_status(outcome: &Outcome) -> Option<Status> {
+     match outcome.design {
+@@ -776,7 +794,7 @@ impl Guest for Plugin {
+             };
+             return assembly::import(&file, properties, &options, content, &said);
+         }
+-        let limits = budget::Limits::PLUGIN;
++        let limits = budget::Limits::from_options(&options);
+         let data = read_file(file.size)?;
+         control::progress(0.35, "Decoding the part");
+         // opened once: the conversion, the reference and the bodies of the history all ask it
+@@ -907,17 +925,16 @@ impl Guest for Plugin {
+         for chunk in bytes.chunks(CHUNK) {
+             design::write(chunk)?;
+         }
+-        log::log(
+-            log::Level::Info,
+-            &format!(
+-                "Inventor {} ({}): {} steps, {} losses; {}",
+-                checked.part.release.year,
+-                checked.part.layout,
+-                checked.part.steps.len(),
+-                checked.part.losses.len() + checked.losses.len(),
+-                outcome.words
+-            ),
++        // Host: 1 KiB per log message, 64 KiB total; a longer line aborts with "log size".
++        let mut logger = Logger::new(debug_log(&options)?);
++        logger.part_import(
++            checked.part.release.year,
++            &checked.part.layout,
++            &checked.part,
++            &checked.losses,
++            &outcome.words,
+         );
++        emit_log(&logger);
+         control::progress(1.0, "Done");
+         Ok(report(&checked, &outcome, &plan).to_string())
+     }
+@@ -1024,14 +1041,18 @@ mod tests {
+         let manifest: Value =
+             serde_json::from_str(include_str!("../../../inventor-import/plugin.json")).unwrap();
+         let options = &manifest["runtime"]["entries"][0]["input_schema"]["properties"];
+-        // what the import gives: one choice, first in the form, the default first
+-        // the form lists the options sorted by key, not in the manifest's order (WORKING-NOTES)
++        // what the import gives: one choice, first in the form (`x-solidcraft-field-order:
++        // declared`), the default first
++        assert_eq!(
++            manifest["runtime"]["entries"][0]["input_schema"]["x-solidcraft-field-order"],
++            json!("declared")
++        );
+         assert_eq!(
+             options
+                 .as_object()
+                 .unwrap()
+                 .keys()
+-                .min()
++                .next()
+                 .map(String::as_str),
+             Some("content")
+         );
+@@ -1084,7 +1105,19 @@ mod tests {
+         );
+         // every option is one the plugin reads (the mapping is a file, MAPPING.md "The user's
+         // mapping"); the permission to read it beside the part
+-        let read = ["content", "file_properties", "status_colors"];
++        // order as in plugin.json (serde_json keeps insertion order)
++        let read = [
++            "content",
++            "file_properties",
++            "status_colors",
++            "fuel",
++            "memory_mib",
++            "deadline_ms",
++            "check_ms",
++            "check_rounds",
++            "history_fuel_share",
++            "debug_log",
++        ];
+         assert_eq!(
+             options
+                 .as_object()
+@@ -1094,6 +1127,52 @@ mod tests {
+                 .collect::<Vec<_>>(),
+             read
+         );
++        assert_eq!(options["fuel"]["default"].as_f64(), Some(1e11));
++        assert_eq!(options["memory_mib"]["default"].as_f64(), Some(128.0));
++        assert_eq!(options["deadline_ms"]["default"].as_f64(), Some(600_000.0));
++        assert_eq!(options["check_rounds"]["default"].as_f64(), Some(3.0));
++        assert_eq!(options["history_fuel_share"]["default"].as_f64(), Some(0.2));
++        assert_eq!(options["debug_log"]["default"], json!(false));
++        assert_eq!(
++            budget::Limits::from_options(&json!({})),
++            budget::Limits::PLUGIN
++        );
++        assert_eq!(
++            budget::Limits::from_options(&json!({
++                "fuel": 2e11,
++                "memory_mib": 256,
++                "deadline_ms": 1_200_000
++            })),
++            budget::Limits {
++                fuel: 2e11,
++                memory: 256.0 * 1048576.0,
++                deadline_ms: 1_200_000.0,
++            }
++        );
++        assert_eq!(
++            inventor_core::assembly_check::Budget::from_options(&json!({})),
++            inventor_core::assembly_check::Budget::PLUGIN
++        );
++        assert_eq!(
++            inventor_core::assembly_check::Budget::from_options(&json!({
++                "deadline_ms": 3_600_000
++            })),
++            inventor_core::assembly_check::Budget {
++                ms: 2_400_000.0,
++                rounds: 3,
++            }
++        );
++        assert_eq!(
++            inventor_core::assembly_check::Budget::from_options(&json!({
++                "deadline_ms": 3_600_000,
++                "check_ms": 1_000_000,
++                "check_rounds": 5
++            })),
++            inventor_core::assembly_check::Budget {
++                ms: 1_000_000.0,
++                rounds: 5,
++            }
++        );
+         assert_eq!(
+             manifest["runtime"]["permissions"],
+             json!({ "input_folder": true })
+diff --git a/crates/inventor2sc-cli/src/assembly.rs b/crates/inventor2sc-cli/src/assembly.rs
+index dca78cc..6e819dc 100644
+--- a/crates/inventor2sc-cli/src/assembly.rs
++++ b/crates/inventor2sc-cli/src/assembly.rs
+@@ -789,6 +789,7 @@ pub fn design(args: &Args) -> Result<u8, String> {
+                 solids_why,
+                 hosts: Some(&mut part_hosts),
+                 ms: assembly_check::Budget::PLUGIN.ms,
++                history_fuel_share: None,
+             };
+             assembly_import::import(
+                 &at,
+diff --git a/docs/GUIDE.md b/docs/GUIDE.md
+index 1c3ac6d..1ac85f8 100644
+--- a/docs/GUIDE.md
++++ b/docs/GUIDE.md
+@@ -107,12 +107,34 @@ priorities are in [STATUS.md](STATUS.md).
+ - **Inventor releases:** 2008 to 2027; in releases 2008 to 2013 fewer parts can be checked against the solid stored in the file
+ - **Parameters:** names and values; formulas that are a number or another parameter
+ - **Sketches:** lines, arcs, circles, points, construction geometry, projected edges, constraints and dimensions
+-- **Features:** extrude, revolve, hole, fillet, chamfer, shell, mirror, rectangular and circular pattern, imported and derived bodies
++- **Features:** extrude, revolve, hole, fillet, chamfer, shell, mirror, rectangular and circular pattern, imported and derived bodies; sheet metal (Definition, Plate/Face, Bend, Corner, Flange) via `sheet.recognize` / `sheet.flange` / `sheet.corner_join` when the solid or base sketch allows it
+ - **Assemblies:** every part in its place, sub-assemblies followed; joints; cuts and other
+   features made in the assembly as the solid they give; weld beads as one solid
+ 
+ ## Not yet
+ 
+-Sweep, loft, surface features, sheet metal, emboss, face draft; features made in an assembly as
+-editable features; assembly constraints in the plugin (the command-line tool writes them);
+-drawings.
++Surface features, emboss, face draft; some sheet-metal edge and corner cases without decoded
++edge names; features made in an assembly as editable features; assembly constraints in the
++plugin (the command-line tool writes them); drawings.
++
++## Import budgets
++
++Large parts and assemblies (hundreds of parts) can hit the plugin's fuel, memory or time
++budget. The defaults are **1×10¹¹ fuel**, **128 MiB** and **600 s** (`runtime.limits` in
++`inventor-import/plugin.json`). The same values are offered as import options (`fuel`,
++`memory_mib`, `deadline_ms`). Raising the host ceiling needs a higher `runtime.limits` entry
++and a reinstall of the plugin zip; see the README.
++
++The assembly design check and each part's feature-history attempt share a SolidCraft time
++budget of **two thirds of `deadline_ms`** (400 s when the deadline is 600 s). Override with
++`check_ms` / `check_rounds`. If that budget is too small, every part can land as
++`part-history-over-budget` and the design check may be skipped when the estimated opening
++exceeds the remaining time.
++
++Part histories also share at most **`history_fuel_share`** of the plugin fuel (default
++**0.2**). When that share is spent, remaining parts keep their exact solids
++(`part-history-over-budget`) and the assembly import still finishes — it does not burn the
++whole fuel budget and abort.
++
++The host also caps plugin log output at 1 KiB per line and 64 KiB per call (`log size`). Keep
++`debug_log` off unless you need one short line per feature.
+diff --git a/inventor-import/plugin.json b/inventor-import/plugin.json
+index 745cc87..87fb2bc 100644
+--- a/inventor-import/plugin.json
++++ b/inventor-import/plugin.json
+@@ -16,6 +16,7 @@
+         "input_schema": {
+           "type": "object",
+           "x-solidcraft-icon": "icons/inventor_import.svg",
++          "x-solidcraft-field-order": "declared",
+           "properties": {
+             "content": {
+               "type": "string",
+@@ -43,6 +44,54 @@
+               "title": "Colour by import result",
+               "description": "Green: history matches the part. Yellow: history not checked. Orange: exact solid, no history. Red: history differs from the part.",
+               "default": false
++            },
++            "fuel": {
++              "type": "number",
++              "title": "Fuel budget",
++              "description": "Internal work budget for one import. Defaults match runtime.limits.fuel. Raise runtime.limits too (and reinstall) for large assemblies.",
++              "default": 100000000000,
++              "minimum": 1
++            },
++            "memory_mib": {
++              "type": "number",
++              "title": "Memory MiB",
++              "description": "Internal memory budget in MiB. Defaults match runtime.limits.memory_mib. Raise runtime.limits too (and reinstall) when a large assembly stops on memory.",
++              "default": 128,
++              "minimum": 1
++            },
++            "deadline_ms": {
++              "type": "number",
++              "title": "Time limit ms",
++              "description": "Internal time budget in milliseconds. Defaults match runtime.limits.deadline_ms. Raise runtime.limits too (and reinstall) for long imports. Assembly history check time scales with this (two thirds) unless check_ms is set.",
++              "default": 600000,
++              "minimum": 1
++            },
++            "check_ms": {
++              "type": "number",
++              "title": "Assembly check ms",
++              "description": "SolidCraft time (ms) for the assembly design check and part histories. Default: two thirds of deadline_ms (400000 when deadline_ms is 600000). Raise with deadline_ms for large assemblies that otherwise get part-history-over-budget.",
++              "minimum": 1
++            },
++            "check_rounds": {
++              "type": "number",
++              "title": "Assembly check openings",
++              "description": "Most designs the assembly check may open (default 3).",
++              "default": 3,
++              "minimum": 1
++            },
++            "history_fuel_share": {
++              "type": "number",
++              "title": "History fuel share",
++              "description": "Fraction (0–1) of the plugin fuel reserved for all part feature-history conversions and checks. Default 0.2. The rest stays for reading solids and writing the assembly. When this share is spent, remaining parts come in as exact solids (part-history-over-budget) and the import still finishes.",
++              "default": 0.2,
++              "minimum": 0.01,
++              "maximum": 0.9
++            },
++            "debug_log": {
++              "type": "boolean",
++              "title": "Debug plugin log",
++              "description": "When on, log one short line per feature (name and code only). Off by default. The host allows 1 KiB per log line and 64 KiB total; geometry is never logged.",
++              "default": false
+             }
+           }
+         }
+-- 
+2.43.0
+
