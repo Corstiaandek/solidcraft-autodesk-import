@@ -14,6 +14,8 @@ pub struct Part {
     pub counts: Counts,
     /// In an order in which each parameter comes after those its expression names.
     pub parameters: Vec<Parameter>,
+    /// The parameters that hold a text, in the file's order.
+    pub text_parameters: Vec<TextParameter>,
     /// Sketches and features in the order they are built.
     pub steps: Vec<Step>,
     /// Every feature the file has, in its order, carried over or not.
@@ -97,6 +99,8 @@ impl Loss {
         match self.code {
             "param-name" => "Parameter renamed",
             "param-formula" => "Parameter formula replaced by its value",
+            "param-text" => "Text parameter not carried over",
+            "sketch3d" => "3D sketch carried over without its constraints",
             "sketch-face" => "Sketch detached from its face",
             "sketch-entity" => "Sketch geometry not carried over",
             "sketch-error" => "Sketch not carried over",
@@ -232,6 +236,23 @@ pub struct Parameter {
     pub literal: bool,
 }
 
+/// A parameter whose value is a text, not a number.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextParameter {
+    pub name: String,
+    pub text: String,
+}
+
+impl Parameter {
+    /// Whether SolidCraft has it as a number without a unit: a plain number that is its own
+    /// value or a formula (which comes to one: MAPPING.md "Parameters"), not the name of
+    /// one of `all`, whose unit it would have.
+    pub fn plain(&self, all: &[Parameter]) -> bool {
+        self.quantity == Quantity::Number
+            && (self.literal || !all.iter().any(|p| p.name == self.expression))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
     Sketch(Sketch),
@@ -299,6 +320,25 @@ pub struct Sketch {
     /// Origin and axes of the sketch coordinates used by its items, in the part.
     pub frame: Frame,
     pub items: Vec<Item>,
+    /// The curves and points of a 3D sketch, in the part (mm). A sketch with any is a 3D
+    /// sketch: it rests on the XY plane and has no items.
+    pub wires: Vec<Wire>,
+}
+
+/// A curve or a point of a 3D sketch, in the part (mm).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Wire {
+    Line { a: V3, b: V3 },
+    /// From `start` through `through` to `end`, counter-clockwise about `normal`.
+    Arc {
+        start: V3,
+        through: V3,
+        end: V3,
+        centre: V3,
+        normal: V3,
+        radius: f64,
+    },
+    Point(V3),
 }
 
 /// A position in a sketch: an existing point by its id, or coordinates for a new one.
@@ -1008,12 +1048,14 @@ pub(crate) mod tests {
                     literal: true,
                 },
             ],
+            text_parameters: Vec::new(),
             steps: vec![
                 Step::Sketch(Sketch {
                     name: "Sketch1".into(),
                     plane: SketchPlane::Origin("XY"),
                     frame,
                     items,
+                    wires: Vec::new(),
                 }),
                 Step::Extrude(Extrude {
                     name: "Extrusion1".into(),

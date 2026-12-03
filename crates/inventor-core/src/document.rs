@@ -567,7 +567,43 @@ fn sketch(s: &Sketch, sketches: &HashMap<&str, u64>, losses: &mut Vec<Loss>) -> 
     if !t.links.is_empty() {
         tables.insert("links".into(), Value::Array(t.links));
     }
+    if !s.wires.is_empty() {
+        tables.insert("view".into(), json!({ "three_d": true }));
+        tables.insert("wires".into(), Value::Array(wires(&s.wires)));
+    }
     (place, Value::Object(tables))
+}
+
+/// The curves and points of a 3D sketch as SolidCraft keeps them: `w1`, `w2`, ... for the
+/// curves, `q1`, ... for the points; `fit` the points a curve is drawn through, `pts` those
+/// it is shown by (for an arc enough to follow it; `sketch.arc3d` keeps as many).
+fn wires(wires: &[Wire]) -> Vec<Value> {
+    let v = |p: &V3| vec3(*p);
+    let (mut curves, mut points) = (0, 0);
+    wires
+        .iter()
+        .map(|w| match w {
+            Wire::Line { a, b } => {
+                curves += 1;
+                json!({ "id": format!("w{curves}"), "fit": [v(a), v(b)], "pts": [v(a), v(b)], "space": "component" })
+            }
+            Wire::Arc { start, through, end, centre, normal, radius } => {
+                curves += 1;
+                let shown: Vec<V3> = crate::sketch3d::arc_points(w).iter().map(v).collect();
+                json!({
+                    "id": format!("w{curves}"),
+                    "arc": { "center": v(centre), "start": v(start), "end": v(end), "normal": v(normal), "radius": crate::geom::num(*radius) },
+                    "fit": [v(start), v(through), v(end)],
+                    "pts": shown,
+                    "space": "component",
+                })
+            }
+            Wire::Point(p) => {
+                points += 1;
+                json!({ "id": format!("q{points}"), "fit": [v(p)], "pts": [v(p)], "space": "component" })
+            }
+        })
+        .collect()
 }
 
 fn unit_of(quantity: Quantity) -> &'static str {
@@ -886,6 +922,13 @@ pub fn write_from(part: &Part, name: &str, base: u64) -> Document {
         features.push(Value::Object(feature));
     }
     let mut json = json!({ "format": FORMAT, "name": name, "units": "mm", "params": params, "features": features });
+    if !part.text_parameters.is_empty() {
+        json["text_params"] = part
+            .text_parameters
+            .iter()
+            .map(|t| json!({ "name": t.name, "text": t.text }))
+            .collect();
+    }
     // the file properties (MAPPING.md "File properties"), as `document.metadata.set` leaves them
     if !part.metadata.is_empty() {
         json["metadata"] = Value::Object(part.metadata.clone());
@@ -1224,6 +1267,92 @@ pub(crate) mod tests {
         let odd = json!({ "format": super::FORMAT, "name": "\u{1}the exact body goes here\u{1}", "params": [], "features": [] });
         let plain = serde_json::to_vec(&super::with_exact_body(&odd, "STEP", "n")).unwrap();
         assert_eq!(super::exact_body_bytes(&odd, "STEP", "n"), plain);
+    }
+
+    /// A part with text parameters and a 3D sketch, for both writers.
+    pub(crate) fn with_texts_and_3d_sketch() -> crate::model::Part {
+        use crate::model::*;
+        let mut part = crate::model::tests::sample();
+        part.text_parameters = vec![
+            TextParameter { name: "JOBNUM".into(), text: "F-6802".into() },
+            TextParameter { name: "NOTE".into(), text: " 5\" pipe ".into() },
+            TextParameter { name: "EMPTY".into(), text: String::new() },
+        ];
+        part.parameters.push(Parameter {
+            name: "half".into(),
+            expression: "3 / 2".into(),
+            quantity: Quantity::Number,
+            literal: false,
+        });
+        part.steps.push(Step::Sketch(Sketch {
+            name: "LOGO".into(),
+            plane: SketchPlane::Origin("XY"),
+            frame: crate::geom::Frame {
+                origin: [0.0; 3],
+                x: [1.0, 0.0, 0.0],
+                y: [0.0, 1.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+            },
+            items: Vec::new(),
+            wires: vec![
+                Wire::Line { a: [0.0, 0.0, 1.5], b: [10.0, 20.0, 30.0] },
+                Wire::Point([1.0, 2.0, 3.0]),
+                Wire::Arc {
+                    start: [8.0, 10.0, 5.0],
+                    through: [10.0, 8.0, 5.0],
+                    end: [12.0, 10.0, 5.0],
+                    centre: [10.0, 10.0, 5.0],
+                    normal: [0.0, 0.0, 1.0],
+                    radius: 2.0,
+                },
+            ],
+        }));
+        part
+    }
+
+    /// Text parameters are a list of their own; a 3D sketch is a sketch on XY with 3D on
+    /// and its curves as `wires` (WORKING-NOTES "Text parameters and 3D sketches").
+    #[test]
+    fn text_parameters_and_a_3d_sketch_are_written() {
+        let d = write(&with_texts_and_3d_sketch(), "plate").json;
+        assert_eq!(
+            d["text_params"],
+            json!([
+                { "name": "JOBNUM", "text": "F-6802" },
+                { "name": "NOTE", "text": " 5\" pipe " },
+                { "name": "EMPTY", "text": "" },
+            ])
+        );
+        assert!(d["params"].as_array().unwrap().contains(&json!({ "name": "half", "expr": "3 / 2", "unit": "" })));
+        let f = d["features"].as_array().unwrap().last().unwrap();
+        assert_eq!((&f["type"], &f["name"]), (&json!("sketch"), &json!("LOGO")));
+        assert_eq!(f["plane"], json!({ "type": "origin", "name": "XY" }));
+        assert_eq!(f["sketch"]["view"], json!({ "three_d": true }));
+        assert_eq!(f["sketch"]["curves"], json!([]));
+        let wires = f["sketch"]["wires"].as_array().unwrap();
+        assert_eq!(
+            wires[0],
+            json!({ "id": "w1", "fit": [[0.0, 0.0, 1.5], [10.0, 20.0, 30.0]], "pts": [[0.0, 0.0, 1.5], [10.0, 20.0, 30.0]], "space": "component" })
+        );
+        assert_eq!(
+            wires[1],
+            json!({ "id": "q1", "fit": [[1.0, 2.0, 3.0]], "pts": [[1.0, 2.0, 3.0]], "space": "component" })
+        );
+        assert_eq!(wires[2]["id"], "w2");
+        assert_eq!(
+            wires[2]["arc"],
+            json!({ "center": [10.0, 10.0, 5.0], "start": [8.0, 10.0, 5.0], "end": [12.0, 10.0, 5.0], "normal": [0.0, 0.0, 1.0], "radius": 2.0 })
+        );
+        assert_eq!(wires[2]["fit"], json!([[8.0, 10.0, 5.0], [10.0, 8.0, 5.0], [12.0, 10.0, 5.0]]));
+        assert_eq!(wires[2]["pts"].as_array().unwrap().len(), 51);
+        // a part without either says neither
+        let plain = write(&crate::model::tests::sample(), "plate").json;
+        assert!(plain.get("text_params").is_none());
+        assert!(plain["features"].as_array().unwrap().iter().all(|f| f["sketch"].get("wires").is_none()));
+        // the safety net keeps both
+        let kept = super::with_exact_body(&d, "STEP", "plate");
+        assert_eq!(kept["text_params"], d["text_params"]);
+        assert!(kept["features"].as_array().unwrap().iter().any(|f| f["name"] == "LOGO"));
     }
 
     #[test]
@@ -1579,6 +1708,7 @@ pub(crate) mod tests {
             plane: SketchPlane::Free,
             frame,
             items,
+            wires: Vec::new(),
         }));
         let d = write(&part, "plate").json;
         let sketch = &d["features"][3]["sketch"];
@@ -1668,6 +1798,7 @@ pub(crate) mod tests {
             plane: SketchPlane::Free,
             frame,
             items: projected_from_edges(),
+            wires: Vec::new(),
         }));
         let d = write(&part, "plate").json;
         let sketch = &d["features"].as_array().unwrap().last().unwrap()["sketch"];

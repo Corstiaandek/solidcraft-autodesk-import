@@ -433,6 +433,10 @@ fn one(
         .as_array_mut()
         .map(std::mem::take)
         .unwrap_or_default();
+    let text_params = checked.document["text_params"]
+        .as_array_mut()
+        .map(std::mem::take)
+        .unwrap_or_default();
     let repeats = features
         .iter()
         .any(|f| matches!(f["type"].as_str(), Some("mirror" | "pattern")));
@@ -449,6 +453,7 @@ fn one(
         features,
         base: 0,
         params,
+        text_params,
         prefix: prefix.to_string(),
         built: bodies,
         ms: selfcheck::Budget::time(ms, bytes),
@@ -705,6 +710,7 @@ mod tests {
                 ],
                 base: 0,
                 params: vec![json!({ "name": format!("{name}__d0"), "expr": "5 mm" })],
+                text_params: vec![json!({ "name": format!("{name}__note"), "text": name })],
                 prefix: format!("{name}__"),
                 built: Some(vec![Built {
                     volume,

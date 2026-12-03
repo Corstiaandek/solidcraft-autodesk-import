@@ -202,7 +202,28 @@ fn bodies(part: &Part, step: &str, params: &mut Map<String, Value>) {
     }
 }
 
+/// A 3D sketch: each line, arc and point with a command of its own. SolidCraft ties the ends
+/// that meet; the design document has them untied (WORKING-NOTES).
+fn sketch_3d(s: &Sketch, out: &mut Vec<Value>) {
+    let v = |p: &V3| vec3(*p);
+    out.push(command("sketch.create3d", json!({ "name": s.name })));
+    for w in &s.wires {
+        out.push(match w {
+            Wire::Line { a, b } => command("sketch.line3d", json!({ "points": [v(a), v(b)] })),
+            Wire::Arc { start, through, end, .. } => command(
+                "sketch.arc3d",
+                json!({ "start": v(start), "through": v(through), "end": v(end) }),
+            ),
+            Wire::Point(p) => command("sketch.point3d", json!({ "point": v(p) })),
+        });
+    }
+    out.push(command("sketch.finish", json!({})));
+}
+
 fn sketch(s: &Sketch, out: &mut Vec<Value>) {
+    if !s.wires.is_empty() {
+        return sketch_3d(s, out);
+    }
     let mut create = object(json!({ "name": s.name }));
     match &s.plane {
         SketchPlane::Origin(name) => {
@@ -374,10 +395,22 @@ pub fn write(part: &Part, name: &str) -> Vec<Value> {
     }
     for p in &part.parameters {
         let mut params = object(json!({ "name": p.name, "expression": p.expression }));
-        if p.quantity == Quantity::Number && p.literal {
+        // a number without a unit, or a formula that comes to one: said, or SolidCraft would
+        // take a bare number for a length (the name of another parameter has that one's unit)
+        if p.plain(&part.parameters) {
             params.insert("unit".into(), json!(""));
         }
         out.push(command("parameters.add", Value::Object(params)));
+    }
+    // a text between quotes of a kind it does not hold: SolidCraft takes one pair off and
+    // keeps the rest as it is, spaces at the ends too (the converter leaves out a text with
+    // both kinds)
+    for t in &part.text_parameters {
+        let quote = if t.text.contains('"') { '\'' } else { '"' };
+        out.push(command(
+            "parameters.add",
+            json!({ "name": t.name, "expression": format!("{quote}{}{quote}", t.text), "unit": "text" }),
+        ));
     }
     // the part as one component with its properties (MAPPING.md "Output"), as the document
     // writes it: the parameters stay the design's, everything after goes into the component
@@ -698,6 +731,35 @@ pub fn write(part: &Part, name: &str) -> Vec<Value> {
 mod tests {
     use serde_json::json;
 
+    /// A text goes between quotes of a kind it does not hold; a formula that comes to a
+    /// plain number says so; a 3D sketch is drawn curve by curve.
+    #[test]
+    fn text_parameters_and_a_3d_sketch_are_commands() {
+        let part = crate::document::tests::with_texts_and_3d_sketch();
+        let script = super::write(&part, "plate");
+        let added = |name: &str| {
+            let found = script
+                .iter()
+                .find(|c| c["command"] == "parameters.add" && c["params"]["name"] == name);
+            found.unwrap()["params"].clone()
+        };
+        assert_eq!(added("JOBNUM"), json!({ "name": "JOBNUM", "expression": "\"F-6802\"", "unit": "text" }));
+        assert_eq!(added("NOTE"), json!({ "name": "NOTE", "expression": "' 5\" pipe '", "unit": "text" }));
+        assert_eq!(added("EMPTY"), json!({ "name": "EMPTY", "expression": "\"\"", "unit": "text" }));
+        assert_eq!(added("half"), json!({ "name": "half", "expression": "3 / 2", "unit": "" }));
+        let at = script.iter().position(|c| c["command"] == "sketch.create3d").unwrap();
+        assert_eq!(
+            script[at..],
+            [
+                json!({ "command": "sketch.create3d", "params": { "name": "LOGO" } }),
+                json!({ "command": "sketch.line3d", "params": { "points": [[0.0, 0.0, 1.5], [10.0, 20.0, 30.0]] } }),
+                json!({ "command": "sketch.point3d", "params": { "point": [1.0, 2.0, 3.0] } }),
+                json!({ "command": "sketch.arc3d", "params": { "start": [8.0, 10.0, 5.0], "through": [10.0, 8.0, 5.0], "end": [12.0, 10.0, 5.0] } }),
+                json!({ "command": "sketch.finish", "params": {} }),
+            ]
+        );
+    }
+
     /// A body brought in whole is read from a file and ends in the part's component.
     #[test]
     fn a_body_brought_in_is_inserted_and_moved_to_the_part() {
@@ -932,6 +994,7 @@ mod tests {
             plane: SketchPlane::Free,
             frame,
             items: crate::document::tests::projected_from_edges(),
+            wires: Vec::new(),
         }));
         let script = super::write(&part, "p");
         assert_eq!(
@@ -1126,6 +1189,7 @@ mod tests {
             plane: SketchPlane::Face([1.0, 2.0, 3.0]),
             frame,
             items: Vec::new(),
+            wires: Vec::new(),
         }));
         let extrude = |sketch: &str, operation| {
             Step::Extrude(Extrude {

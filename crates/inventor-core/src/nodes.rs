@@ -24,6 +24,19 @@ pub const PARAMETER: &str = "90874d26";
 pub const FORMULA_NUMBER: &str = "f8a77a04";
 pub const FORMULA_PARAMETER: &str = "f8a77a05";
 pub const UNIT: &str = "f8a779fd";
+/// A text parameter and the operators of a formula: read by `formula`, not decoded here.
+pub const TEXT_PARAMETER: &str = "8367b125";
+pub const FORMULA_ADD: &str = "f8a77a06";
+pub const FORMULA_SUBTRACT: &str = "f8a77a07";
+pub const FORMULA_MULTIPLY: &str = "f8a77a08";
+pub const FORMULA_DIVIDE: &str = "f8a77a09";
+pub const FORMULA_NEGATE: &str = "f8a77a0c";
+pub const FORMULA_GROUP: &str = "f8a77a0d";
+/// The arc or circle of a 3D sketch (its points are `WORK_POINT`, its lines `AXIS`): read
+/// by `sketch3d`, not decoded here.
+pub const ARC_3D: &str = "9e43716a";
+/// A line of a 3D sketch that names the point at its middle too (the segments of a route).
+pub const LINE_3D_MIDDLE: &str = "c1a45d98";
 pub const ENTITY_ATTRIBUTE: &str = "90874d15";
 pub const PROJECTION_LINK: &str = "64de16f3";
 pub const LABEL: &str = "2b48a42b";
@@ -164,6 +177,15 @@ pub fn unit_kind(factor_type: &str) -> Option<&'static str> {
         "5c30cdf0" | "5c30cdf6" => Some("angle"),
         "5f9d0022" => Some("number"),
         _ => None,
+    }
+}
+
+/// As [`unit_kind`] for the unit of a number inside a formula, where `5f9d0023` is the
+/// factor of a number without a unit (`2 ul`; FORMAT.md "Formulas").
+pub fn formula_unit_kind(factor_type: &str) -> Option<&'static str> {
+    match factor_type {
+        "5f9d0023" => Some("number"),
+        other => unit_kind(other),
     }
 }
 
@@ -1424,6 +1446,19 @@ impl<'a> Model<'a> {
             .and_then(|i| self.raw.get(i))
             .and_then(|n| n.data.get(10))
             .is_some_and(|flags| flags & 0x04 != 0)
+    }
+
+    /// The numbers of the nodes of a type, decoded or not, in node order.
+    pub fn numbers_of<'s>(&'s self, type_id: &'s str) -> impl Iterator<Item = u32> + 's {
+        self.raw
+            .iter()
+            .filter(move |n| n.type_id == type_id)
+            .map(|n| n.number)
+    }
+
+    /// The bytes of a node as they lie in the file, decoded or not.
+    pub fn bytes(&self, number: u32) -> Option<&'a [u8]> {
+        Some(self.raw.get((number as usize).checked_sub(1)?)?.data.as_slice())
     }
 
     /// The `index` (header A) of a node that has no decoder, such as a body node.

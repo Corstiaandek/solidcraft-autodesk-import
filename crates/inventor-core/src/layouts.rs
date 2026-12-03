@@ -12,6 +12,22 @@ const HEADER_PAD: [(u32, usize); 3] = [(FIRST_YEAR, 0), (2019, 4), (2021, 8)]; /
 const NODE_TAIL: [(u32, bool); 2] = [(FIRST_YEAR, false), (2015, true)]; // property tail after each node
                                                                          // what follows the points of an ellipse or spline of a sketch: one list, or a count with two lists when it is 1
 const CURVE_COUNTED: [(u32, bool); 2] = [(FIRST_YEAR, false), (2020, true)];
+// in a point, line or arc of a 3D sketch: bytes between the reference to the sketch and what follows
+const SKETCH3D_EXTRA: [(u32, usize); 2] = [(FIRST_YEAR, 0), (2018, 4)];
+/// In a point, line or arc of a 3D sketch, from the end of header B: the entity flags and a
+/// u32 before the reference to the sketch.
+pub const SKETCH3D_SKETCH_AT: usize = 8;
+/// In a 3D sketch `3ae9d8da`, after header AS: a u32 before the list of its entities.
+pub const SKETCH3D_LIST_AT: usize = 4;
+/// What ends a 3D sketch after its list: 8 bytes and the box of its geometry.
+pub const SKETCH3D_TAIL: usize = 56;
+/// A formula's number, a reference to a parameter and its operators with two operands and
+/// one: 6 bytes, then the reference to the unit; the lengths of the whole nodes.
+pub const FORMULA_HEAD: usize = 6;
+pub const FORMULA_NUMBER_LEN: usize = 24;
+pub const FORMULA_PARAMETER_LEN: usize = 14;
+pub const FORMULA_BINARY_LEN: usize = 18;
+pub const FORMULA_UNARY_LEN: usize = 14;
 
 pub use autodesk_core::layouts::{solid_coedge_numbered, solid_version_known, SOLID_MM_PER_UNIT};
 
@@ -91,6 +107,16 @@ impl Layout {
     /// Length of header A.
     pub fn head_a(&self) -> usize {
         22 + self.content_pad
+    }
+
+    /// Length of header B.
+    pub fn head_b(&self) -> usize {
+        self.head_a() + self.header_pad
+    }
+
+    /// See `SKETCH3D_EXTRA`.
+    pub fn sketch3d_extra(&self) -> usize {
+        pick(&SKETCH3D_EXTRA, self.year)
     }
 }
 

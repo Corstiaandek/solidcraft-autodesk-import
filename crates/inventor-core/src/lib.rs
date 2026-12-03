@@ -24,6 +24,7 @@ mod convert;
 pub mod document;
 pub mod drill;
 pub mod finder;
+pub mod formula;
 pub mod iprops;
 pub mod layouts;
 pub mod model;
@@ -34,6 +35,7 @@ pub mod pick;
 pub mod regions;
 pub mod script;
 pub mod selfcheck;
+pub mod sketch3d;
 pub mod status_colors;
 
 pub use autodesk_core::{curve, geom, helix, step, winding};
@@ -379,6 +381,7 @@ impl Source {
             health: nodes.health(),
             counts: out.counts,
             parameters: out.parameters,
+            text_parameters: out.text_parameters,
             steps: out.steps,
             features,
             losses,

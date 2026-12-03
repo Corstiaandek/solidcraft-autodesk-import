@@ -62,6 +62,37 @@ fn on_circle(centre: V3, normal: V3, major: V3, radius: f64) -> V3 {
     )
 }
 
+/// The most curves and points a 3D sketch is carried over with: a command script draws each
+/// with one command, and SolidCraft takes longer for each the more there are (WORKING-NOTES).
+const SKETCH3D_MOST: usize = 1000;
+
+/// A name SolidCraft takes for the parameter `name` that none in `taken` has (MAPPING.md
+/// "Parameters"); it is taken then.
+fn renamed(name: &str, taken: &mut HashSet<String>) -> String {
+    let mut base: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if !base.starts_with(|c: char| c.is_ascii_alphabetic()) || RESERVED_NAMES.contains(&base.as_str())
+    {
+        base = format!("p_{base}");
+    }
+    let mut new = base.clone();
+    let mut k = 1;
+    while taken.contains(&new.to_lowercase()) {
+        k += 1;
+        new = format!("{base}_{k}");
+    }
+    taken.insert(new.to_lowercase());
+    new
+}
+
 fn valid_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic())
@@ -262,6 +293,7 @@ pub(crate) struct Output {
     /// that could not be read, a feature the browser does not list).
     pub unlisted: Vec<usize>,
     pub parameters: Vec<Parameter>,
+    pub text_parameters: Vec<TextParameter>,
     pub steps: Vec<Step>,
     pub losses: Vec<Loss>,
     pub counts: Counts,
@@ -360,6 +392,9 @@ pub(crate) struct Converter<'a> {
     /// entry node number → why it was set aside as leaving the body as it is ([`Self::aside`],
     /// [`Self::group`]): a mirror or pattern of it has nothing of it to repeat
     set_aside: HashMap<u32, String>,
+    /// The 3D sketches that are carried over, in the order of the history: they go after
+    /// every other step (MAPPING.md "3D sketches").
+    sketches_3d: Vec<Sketch>,
     /// (sketch name, point): edge projections SolidCraft refused at an earlier try
     avoid: &'a [(String, V3)],
     /// the fillets (by the name of their command) to ask of SolidCraft another way
@@ -480,6 +515,8 @@ enum Entry {
     Aside(u32, &'static str),
     /// An add-in's folder around sketches and work features: it leaves the body as it is.
     Group(u32),
+    /// A 3D sketch: it leaves the body as it is.
+    Sketch3d(u32),
     /// An entry of a kind that is not known; it may shape the body.
     Unknown(u32),
 }
@@ -551,11 +588,13 @@ impl<'a> Converter<'a> {
                 features: Vec::new(),
                 unlisted: Vec::new(),
                 parameters: Vec::new(),
+                text_parameters: Vec::new(),
                 steps: Vec::new(),
                 losses: Vec::new(),
                 counts: Counts::default(),
                 bodies: Default::default(),
             },
+            sketches_3d: Vec::new(),
             several_bodies: false,
             body_names: HashMap::new(),
             body_names_used: HashSet::new(),
@@ -1043,29 +1082,7 @@ impl<'a> Converter<'a> {
         }
         for p in &params {
             if !p.name.is_empty() && !safe.contains_key(p.name) {
-                let mut base: String = p
-                    .name
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || c == '_' {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
-                if !base.starts_with(|c: char| c.is_ascii_alphabetic())
-                    || RESERVED_NAMES.contains(&base.as_str())
-                {
-                    base = format!("p_{base}");
-                }
-                let mut new = base.clone();
-                let mut k = 1;
-                while taken.contains(&new.to_lowercase()) {
-                    k += 1;
-                    new = format!("{base}_{k}");
-                }
-                taken.insert(new.to_lowercase());
+                let new = renamed(p.name, &mut taken);
                 self.lose(
                     "degraded",
                     p.name,
@@ -1075,6 +1092,7 @@ impl<'a> Converter<'a> {
                 safe.insert(p.name, new);
             }
         }
+        self.text_parameters(&mut taken);
         // inside an assembly every name gets the part's prefix: the names stay apart as they were
         if !self.param_prefix.is_empty() {
             for name in safe.values_mut() {
@@ -1103,14 +1121,8 @@ impl<'a> Converter<'a> {
             done: HashSet<&'p str>,
             active: HashSet<&'p str>,
         }
-        fn put<'p>(c: &mut Converter, w: &mut Walk<'_, 'p>, i: usize) {
-            let p = &w.params[i];
-            if w.done.contains(p.name) || w.active.contains(p.name) {
-                return;
-            }
-            w.active.insert(p.name);
-            let m = c.m;
-            let quantity = if w.angle_names.contains(p.name) {
+        fn quantity_of(c: &Converter, w: &Walk, p: &P) -> Quantity {
+            if w.angle_names.contains(p.name) {
                 Quantity::Angle
             } else {
                 match c.unit_kind(p.unit) {
@@ -1118,7 +1130,100 @@ impl<'a> Converter<'a> {
                     Some("number") => Quantity::Number,
                     _ => Quantity::Length,
                 }
+            }
+        }
+        /// The formula of parameter `i`, which is of sums, differences, products and
+        /// quotients, in SolidCraft's words; `None` unless every part of it can be said and
+        /// SolidCraft comes to the value the file has for the parameter (MAPPING.md
+        /// "Parameters"). The parameters it names are emitted first.
+        fn formula_of<'p>(
+            c: &mut Converter,
+            w: &mut Walk<'_, 'p>,
+            i: usize,
+            quantity: Quantity,
+        ) -> Option<String> {
+            use crate::formula::{self, Formula, Written};
+            let m = c.m;
+            let p = &w.params[i];
+            let tree = formula::read(m, p.formula)?;
+            let mut named: Vec<(u32, usize)> = Vec::new();
+            for node in tree.parameters() {
+                let name = match m.get_as(node, n::PARAMETER).map(|r| &r.body) {
+                    Some(Body::Parameter { name, .. })
+                        if !name.is_empty() && name != p.name && !w.active.contains(name.as_str()) =>
+                    {
+                        name.as_str()
+                    }
+                    _ => return None,
+                };
+                named.push((node, *w.first.get(name)?));
+            }
+            for &(_, at) in &named {
+                put(c, w, at);
+            }
+            // (powers of length, of angle) and the value as SolidCraft has it
+            let powers = |q: Quantity| match q {
+                Quantity::Length => (1, 0),
+                Quantity::Angle => (0, 1),
+                Quantity::Number => (0, 0),
             };
+            let said = |q: Quantity, v: f64| match q {
+                Quantity::Length => v * 10.0,
+                Quantity::Angle => v.to_degrees(),
+                Quantity::Number => v,
+            };
+            // a number as short as the other values are written when that is the same number
+            let number = |v: f64| {
+                let short = text(v);
+                match short.parse::<f64>() {
+                    Ok(r) if (r - v).abs() <= 1e-12 * v.abs().max(1.0) => (r, short),
+                    _ => (v, formula::exact(v)),
+                }
+            };
+            let mut leaf = |f: &Formula| match f {
+                Formula::Number { value, unit } => {
+                    let kind = match &m.get_as(*unit, n::UNIT)?.body {
+                        Body::Unit { over, under } if under.is_empty() && over.len() == 1 => {
+                            n::formula_unit_kind(m.type_of(over[0])?)?
+                        }
+                        _ => return None,
+                    };
+                    let (q, unit) = match kind {
+                        "length" => (Quantity::Length, " mm"),
+                        "angle" => (Quantity::Angle, " deg"),
+                        _ => (Quantity::Number, ""),
+                    };
+                    let (v, digits) = number(said(q, *value));
+                    let (length, angle) = powers(q);
+                    Some(Written::leaf(v, length, angle, format!("{digits}{unit}")))
+                }
+                Formula::Parameter(node) => {
+                    let q = &w.params[named.iter().find(|(n, _)| n == node)?.1];
+                    let quantity = quantity_of(c, w, q);
+                    let (length, angle) = powers(quantity);
+                    Some(Written::leaf(
+                        said(quantity, q.value),
+                        length,
+                        angle,
+                        w.safe[q.name].clone(),
+                    ))
+                }
+                _ => None,
+            };
+            let written = formula::write(&tree, &mut leaf)?;
+            let want = said(quantity, p.value);
+            (powers(quantity) == (written.length, written.angle)
+                && (written.value - want).abs() <= 1e-9 * want.abs().max(1.0))
+            .then_some(written.text)
+        }
+        fn put<'p>(c: &mut Converter, w: &mut Walk<'_, 'p>, i: usize) {
+            let p = &w.params[i];
+            if w.done.contains(p.name) || w.active.contains(p.name) {
+                return;
+            }
+            w.active.insert(p.name);
+            let m = c.m;
+            let quantity = quantity_of(c, w, p);
             let value = match quantity {
                 Quantity::Angle => format!("{} deg", text(p.value.to_degrees())),
                 Quantity::Length => format!("{} mm", text(p.value * 10.0)),
@@ -1157,9 +1262,13 @@ impl<'a> Converter<'a> {
                     }
                 }
                 (Some(n::FORMULA_NUMBER), Some(_)) => {}
-                _ if p.formula != 0 => {
-                    c.lose("degraded", p.name, format!("the formula of parameter {} is not carried over; its value {value} is kept", p.name), "param-formula")
-                }
+                _ if p.formula != 0 => match formula_of(c, w, i, quantity) {
+                    Some(formula) => {
+                        expression = formula;
+                        literal = false;
+                    }
+                    None => c.lose("degraded", p.name, format!("the formula of parameter {} is not carried over; its value {value} is kept", p.name), "param-formula"),
+                },
                 _ => {}
             }
             c.out.parameters.push(Parameter {
@@ -1183,6 +1292,55 @@ impl<'a> Converter<'a> {
             if !p.name.is_empty() && first[p.name] == i {
                 put(self, &mut walk, i);
             }
+        }
+    }
+
+    /// The parameters that hold a text (MAPPING.md "Parameters"); `taken` are the names the
+    /// other parameters have.
+    fn text_parameters(&mut self, taken: &mut HashSet<String>) {
+        let m = self.m;
+        let nodes: Vec<u32> = m.numbers_of(n::TEXT_PARAMETER).collect();
+        for node in nodes {
+            let Some((name, text)) = crate::formula::text_parameter(m, node) else {
+                self.lose(
+                    "dropped",
+                    "Text parameter",
+                    "a text parameter could not be read and is not carried over".into(),
+                    "param-text",
+                );
+                continue;
+            };
+            // a command says a text between quotes of one kind
+            if name.is_empty() || (text.contains('"') && text.contains('\'')) {
+                let why = if name.is_empty() {
+                    "it has no name"
+                } else {
+                    "it holds both kinds of quotation marks"
+                };
+                self.lose(
+                    "dropped",
+                    &name,
+                    format!("the text parameter {name} with the text {text:?} is not carried over: {why}"),
+                    "param-text",
+                );
+                continue;
+            }
+            let new = if valid_name(&name) && taken.insert(name.to_lowercase()) {
+                name.clone()
+            } else {
+                let new = renamed(&name, taken);
+                self.lose(
+                    "degraded",
+                    &name,
+                    format!("parameter {name} is renamed to {new}"),
+                    "param-name",
+                );
+                new
+            };
+            self.out.text_parameters.push(TextParameter {
+                name: format!("{}{new}", self.param_prefix),
+                text,
+            });
         }
     }
 
@@ -1557,6 +1715,7 @@ impl<'a> Converter<'a> {
             plane: plane.unwrap_or(SketchPlane::Free),
             frame,
             items: Vec::new(),
+            wires: Vec::new(),
         }));
         let mut arcs = 0;
         // projected points made so far: SolidCraft numbers them `p1`, `p2`, ... through the sketch
@@ -4179,7 +4338,7 @@ impl<'a> Converter<'a> {
                             | n::WORK_POINT
                             | n::UCS
                             | n::ANNOTATIONS => continue,
-                            n::SKETCH_3D => Entry::Aside(e, "a 3D sketch does not change the body"),
+                            n::SKETCH_3D => Entry::Sketch3d(e),
                             n::DECAL => Entry::Aside(e, "a decal does not change the body"),
                             // empty, or holding only folders like itself: nothing to lose
                             n::UNNAMED_FOLDER if self.hollow(e, 0) => continue,
@@ -4246,6 +4405,93 @@ impl<'a> Converter<'a> {
                 "feature-aside"
             },
         );
+    }
+
+    /// A 3D sketch (MAPPING.md "3D sketches"): its lines, arcs and free points become a 3D
+    /// sketch after every other step, what else it holds is named. It leaves the body as it
+    /// is either way.
+    fn sketch_3d(&mut self, number: u32) {
+        const ASIDE: &str = "a 3D sketch does not change the body";
+        let name = self.name_of(number, "Entry");
+        self.set_aside.insert(number, ASIDE.to_string());
+        let read = crate::sketch3d::read(self.m, number);
+        let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let mut holds = Vec::new();
+        let mut unread = Vec::new();
+        if let Some(r) = &read {
+            let of = |f: fn(&Wire) -> bool| r.wires.iter().filter(|w| f(w)).count();
+            for (n, one, many) in [
+                (of(|w| matches!(w, Wire::Line { .. })), "line", "lines"),
+                (of(|w| matches!(w, Wire::Arc { .. })), "arc", "arcs"),
+                (of(|w| matches!(w, Wire::Point(_))), "point", "points"),
+            ] {
+                if n > 0 {
+                    holds.push(count(n, one, many));
+                }
+            }
+            unread = r.unread.iter().map(|(what, n)| format!("{n} × {what}")).collect();
+        }
+        // why the sketch is not carried over at all
+        let why = match &read {
+            None => Some("it could not be read".to_string()),
+            Some(r) if r.wires.is_empty() && unread.is_empty() => Some("it is empty".to_string()),
+            Some(r) if r.wires.is_empty() => Some(format!(
+                "it holds only what is not read ({})",
+                unread.join(", ")
+            )),
+            Some(r) if r.wires.len() > SKETCH3D_MOST => Some(format!(
+                "it holds {}, more than the {SKETCH3D_MOST} curves and points a 3D sketch is given",
+                holds.join(", ")
+            )),
+            // a second entry of its name: the features find their sketches by name
+            Some(_) if self.labels.values().filter(|l| **l == name).count() > 1 => {
+                Some(format!("another entry is named {name} too (it holds {})", holds.join(", ")))
+            }
+            Some(_) => None,
+        };
+        if let Some(why) = why {
+            self.lose(
+                "degraded",
+                &name,
+                format!("{name} is not carried over: {ASIDE}, and {why}"),
+                "feature-aside",
+            );
+            return;
+        }
+        let r = read.expect("read above");
+        let mut message = format!(
+            "{name} is carried over as a 3D sketch with {}, each where the file has it; nothing holds them there",
+            match holds.as_slice() {
+                [most @ .., last] if !most.is_empty() => format!("{} and {last}", most.join(", ")),
+                _ => holds.join(", "),
+            }
+        );
+        if r.constraints > 0 {
+            message.push_str(&format!(
+                "; its {} not carried over",
+                count(
+                    r.constraints,
+                    "constraint or dimension is",
+                    "constraints and dimensions are"
+                )
+            ));
+        }
+        if !unread.is_empty() {
+            message.push_str(&format!("; not carried over: {}", unread.join(", ")));
+        }
+        self.lose("degraded", &name, message, "sketch3d");
+        self.sketches_3d.push(Sketch {
+            name,
+            plane: SketchPlane::Origin("XY"),
+            frame: Frame {
+                origin: [0.0; 3],
+                x: [1.0, 0.0, 0.0],
+                y: [0.0, 1.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+            },
+            items: Vec::new(),
+            wires: r.wires,
+        });
     }
 
     /// A client feature that holds sketches and work features and no feature (`Driven Length`
@@ -4462,9 +4708,11 @@ impl<'a> Converter<'a> {
             }
             // the bodies this entry is the first to name
             let unseen = match entry {
-                Entry::Feature(n) | Entry::Aside(n, _) | Entry::Group(n) | Entry::Unknown(n) => {
-                    self.see_bodies(n)
-                }
+                Entry::Feature(n)
+                | Entry::Aside(n, _)
+                | Entry::Group(n)
+                | Entry::Sketch3d(n)
+                | Entry::Unknown(n) => self.see_bodies(n),
             };
             let number = match entry {
                 Entry::Feature(number) => number,
@@ -4474,6 +4722,10 @@ impl<'a> Converter<'a> {
                 }
                 Entry::Group(number) => {
                     self.group(number);
+                    continue;
+                }
+                Entry::Sketch3d(number) => {
+                    self.sketch_3d(number);
                     continue;
                 }
                 Entry::Unknown(number) => {
@@ -8028,7 +8280,7 @@ impl<'a> Converter<'a> {
                 self.out
                     .parameters
                     .iter()
-                    .any(|p| p.name == *name && p.quantity == Quantity::Number && p.literal)
+                    .any(|p| p.name == *name && p.plain(&self.out.parameters))
             });
             Ok(match (plain, linked) {
                 (Some(name), _) => (*value, name.to_string(), None),
@@ -8784,6 +9036,8 @@ impl<'a> Converter<'a> {
         for number in sketches {
             let _ = self.need_sketch(number);
         }
+        let late = std::mem::take(&mut self.sketches_3d);
+        self.out.steps.extend(late.into_iter().map(Step::Sketch));
         self.out
     }
 }

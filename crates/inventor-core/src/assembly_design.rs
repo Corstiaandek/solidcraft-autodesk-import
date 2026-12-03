@@ -108,6 +108,8 @@ pub struct History {
     pub base: u64,
     /// The part's parameters, named with its prefix (`document::parameter_prefix`).
     pub params: Vec<Value>,
+    /// Its text parameters, named the same way (the document's `text_params`).
+    pub text_params: Vec<Value>,
     pub prefix: String,
     /// The bodies the history builds, as measured in the part's own design (none: it was not
     /// measured, the history is kept on request).
@@ -2232,6 +2234,7 @@ pub fn write(plan: &mut Plan) -> Written {
     // the histories: each part's features in its component, in the ids kept for them, and its
     // parameters in the design's one list
     let mut params = Vec::new();
+    let mut text_params = Vec::new();
     let mut history_parts = Vec::new();
     let mut history_ms = 0.0;
     let mut histories = Vec::new();
@@ -2244,6 +2247,7 @@ pub fn write(plan: &mut Plan) -> Written {
         history_parts.push((i, h.features.len()));
         history_ms += h.ms;
         params.extend(h.params.iter().cloned());
+        text_params.extend(h.text_params.iter().cloned());
         histories.append(&mut h.features);
     }
     let history_features = histories.len();
@@ -2354,6 +2358,9 @@ pub fn write(plan: &mut Plan) -> Written {
         .unwrap_or_default();
     // (the lists are moved in, the STEP texts of all parts with them)
     let mut json = design::document(&top, params, features, components, occs);
+    if !text_params.is_empty() {
+        json["text_params"] = Value::Array(text_params);
+    }
     if !members.is_empty() {
         json["assembly"] = design::rigid_group(
             take(),

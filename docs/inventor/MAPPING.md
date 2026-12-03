@@ -61,7 +61,39 @@ One `parameters.add {name, expression}` per parameter node with a name.
 - Formula is a reference to another named parameter → the expression is that name. Emit a
   parameter after the one it refers to, whatever their order in the file.
 - Formula is a number → `"<value> mm"` or `"<value> deg"` from the parameter's evaluated value.
-- Any other formula → the same number, plus loss `param-formula` (degraded).
+- Formula is a tree of sums, differences, products, quotients, minus signs and brackets over
+  numbers and named parameters (FORMAT.md "Formulas") → that formula in SolidCraft's words
+  (`tag_width / 2`, `350 mm - 20 mm`, `-(a + b) * 1.5`), **when SolidCraft comes to the value
+  the file has**. The importer works the formula out as SolidCraft will, from what it writes:
+  - a number is written by its own unit: a length `<cm × 10> mm`, an angle `<degrees> deg`,
+    a plain number or one with the unit `ul` bare (Inventor's `2 ul` is `2`); with nine
+    decimals when that is the same number, else with every digit. A number of another unit
+    cannot be said;
+  - a parameter is its emitted name, with the value and the kind (length, angle, plain) it
+    is emitted with; it is emitted first. A parameter that is not named, is the parameter
+    itself or one being emitted on its behalf cannot be said;
+  - a sum or difference needs both sides of one kind; a product adds the powers of length and
+    of angle, a quotient subtracts them (SolidCraft's expressions keep units the same way:
+    WORKING-NOTES); nothing divides by zero;
+  - the result must be of the parameter's kind and within 1e-9 (of the value, or of 1 when
+    the value is smaller) of the parameter's value in mm or degrees.
+  Brackets are written wherever the file's order of operations would otherwise change (the
+  right side of a difference or a quotient, a sum inside a product, a negative number on the
+  right). A formula that comes to a plain number is added with `unit: ""` in a script: a
+  bare number without it would be a length there.
+- Any other formula (a function, a power, a number of another unit, a result SolidCraft would
+  not come to) → the same number, plus loss `param-formula` (degraded).
+
+**Text parameters** (FORMAT.md "Text parameters"): one `parameters.add {name, expression,
+unit: "text"}` each after the numbers, in the file's order; in a document the list
+`text_params` of `{name, text}`. The text is the one the file holds. Names follow the rule
+above (one set of names with the numbers; loss `param-name` when renamed) and get the part's
+prefix inside an assembly. In a script the text stands between double quotes, or between
+single quotes when it holds a double one: SolidCraft takes one pair of quotes off and keeps
+the rest as it is, spaces at the ends too. Loss `param-text` (dropped), with the name and the
+text: a text that holds both kinds of quotes, a parameter without a name, a node that does
+not read. Nothing in the design uses a text parameter yet (sketch texts are not carried
+over).
 
 ## Sketches
 
@@ -394,9 +426,33 @@ before that entry (it acts where its parent stands). Every entry ends as one of:
   chamfers, face picks and projections after it are still trusted. These are: a feature
   below the end-of-part marker, a suppressed feature (flag bit 0x4; loss code
   `suppressed`), a Thread (class
-  `0619aa28`), a TaggingFeature (class `e899dbdf`), a 3D sketch, a decal, the folder
+  `0619aa28`), a TaggingFeature (class `e899dbdf`), a 3D sketch that is not carried over
+  ("3D sketches" below), a decal, the folder
   without a name `26287e96` when it holds something (empty, or holding only folders like itself, it
   is nothing);
+- a 3D sketch `3ae9d8da` (FORMAT.md "3D sketches"): a SolidCraft 3D sketch of its name with
+  its lines (`sketch.line3d`, two points each; the lines of a route too), its arcs (`sketch.arc3d`: start, the point
+  half-way along, end) and the points no curve names (`sketch.point3d`), in mm in the part,
+  each drawn by itself. In a document: a sketch on the XY origin plane with `view.three_d`
+  and one `wires` entry for each (`w1`, ... curves, `q1`, ... points; WORKING-NOTES for the
+  fields). It does not change the body and does not count as a lost feature. Rules:
+  - **after every other step**, in the order of the history: no feature of the part is built
+    from it, and nothing before it changes;
+  - loss `sketch3d` (degraded) says what it holds and what is left behind: "NAME is carried
+    over as a 3D sketch with 214 lines and 3 arcs, each where the file has it; nothing holds
+    them there; its 1088 constraints and dimensions are not carried over; not carried over:
+    2 × spline". Its constraints are never carried over. A script ties ends that meet (the
+    command does); a document leaves them free;
+  - not carried over, counted in that loss by what they are: a spline, a curve of a kind that
+    is not read, a plane, a circle (`sketch.arc3d` draws no full turn), a line or an arc
+    whose end points are not where its own numbers put them (within 1e-5 mm), a point that
+    does not read;
+  - the whole sketch stays behind as `feature-aside` ("NAME is not carried over: a 3D sketch
+    does not change the body, and WHY") when it is empty, holds nothing that is read, does
+    not read, shares its name with another entry (features find their sketches by name), or
+    holds more than 1000 curves and points (a script draws each with a command and SolidCraft
+    takes longer for each the more there are: 4000 lines 37 s, WORKING-NOTES; no entry of
+    the corpus has as many, the largest carried over is the issue's with 217).
 - a client feature `4ef32ef0` that holds no feature, only sketches and work features
   (FORMAT.md "Client features": `Driven Length` of frame members, the only such entry in
   the corpus, 148 parts): the same loss `feature-aside` (degraded, not a lost feature),
