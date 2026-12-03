@@ -25,6 +25,7 @@ const USAGE: &str =
        autodesk2sc --json part.ipt [--emit script|document|step] [--year N]
        autodesk2sc --cache-key WHAT FILE...
        autodesk2sc assembly.iam --references [--reach project|plugin] [--root DIR]
+       autodesk2sc part.ipt --appearance
        autodesk2sc assembly.iam --occurrences [--check] [--reach project|plugin] [--root DIR]
        autodesk2sc assembly.iam --constraints [--check] [--root DIR]
        autodesk2sc assembly.iam --features [--check] [-o OUTDIR]
@@ -82,6 +83,9 @@ const USAGE: &str =
               the document that owns it, mm, and the entity it names); no design is
               written. --check looks each side up by its name in the stored solid of its
               part and measures the constraint on the placed sides (mm, radians)
+  --appearance for a part: print as JSON its Inventor appearance as the file defines it
+              (name, colour, opacity, the image it names, how it was found; or why its
+              colour is not known); no design is written
   --features for an assembly: print as JSON the features made in it (kind, name, the
               occurrences each changes, as paths of occurrence ids), its own work geometry
               and sketches, and the bodies it stores for the occurrences its features
@@ -187,6 +191,8 @@ struct Args {
     occurrences: bool,
     constraints: bool,
     features: bool,
+    /// Print the part's Inventor appearance (`--appearance`).
+    appearance: bool,
     check: bool,
     /// For a Fusion file: its designs are written out as files of their own (`--designs`).
     designs: bool,
@@ -231,6 +237,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
         occurrences: false,
         constraints: false,
         features: false,
+        appearance: false,
         check: false,
         designs: false,
         structure: false,
@@ -270,6 +277,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--occurrences" => out.occurrences = true,
             "--constraints" => out.constraints = true,
             "--features" => out.features = true,
+            "--appearance" => out.appearance = true,
             "--check" => out.check = true,
             "--plan" => out.plan = true,
             "--check-only" => out.check_only = true,
@@ -470,8 +478,9 @@ const STUCK: u8 = 4;
 /// for every input with that key.
 const KEY_IGNORES_PARAMS_OF: &[&str] = &["document.metadata.set", "component.metadata.set"];
 /// The top-level keys of a design document the key of a kept answer leaves out, for the same
-/// reason (an opened document's metadata is not checked and is no timeline entry).
-const KEY_IGNORES_DOCUMENT_KEYS: &[&str] = &["metadata"];
+/// reason (an opened document's metadata is not checked and is no timeline entry; the
+/// appearances colour its components and change no body).
+const KEY_IGNORES_DOCUMENT_KEYS: &[&str] = &["metadata", "appearances"];
 /// The keys of each of a design document's components the key leaves out: the part's
 /// properties (its fields and its free properties), as with the design's.
 const KEY_IGNORES_COMPONENT_KEYS: &[&str] = &["metadata", "properties"];
@@ -852,6 +861,10 @@ fn as_plugin(
     };
     let mut out =
         json!({ "lost_features": checked.lost(), "lost_that_count": checked.lost_that_count() });
+    // the part's Inventor appearance, as the design's component has it
+    if let Some(found) = &checked.part.appearance {
+        out["appearance"] = found.facts();
+    }
     if args.exact_only {
         out["exact_only"] = json!(true);
     }
@@ -2727,6 +2740,12 @@ fn run(args: &Args) -> Result<u8, String> {
     } else {
         usize::MAX
     };
+    if args.appearance {
+        // the styles and the property sets alone are asked
+        let found = inventor_core::Source::of(file, 0).appearance();
+        println!("{}", String::from_utf8_lossy(&pretty(&found.facts())));
+        return Ok(0);
+    }
     let mut source = inventor_core::Source::of(file, solid_limit);
     source.set_properties(properties(args)?);
     let plan =

@@ -936,6 +936,13 @@ pub fn write_from(part: &Part, name: &str, base: u64) -> Document {
     let (component, renamed) = component_name(name);
     losses.extend(renamed);
     in_component(&mut json, &component, &part.component);
+    // the part's Inventor appearance as its component's (MAPPING.md "Appearance")
+    if let (Some(look), Some(id)) = (
+        part.appearance.as_ref().and_then(|a| a.look()),
+        json["components"][0]["id"].as_u64(),
+    ) {
+        crate::appearance::apply(&mut json, &[(id, look)]);
+    }
     Document { json, losses }
 }
 

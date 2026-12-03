@@ -179,6 +179,7 @@ pub fn color_by_status(imported: &mut Imported) {
         .as_str()
         .unwrap_or("")
         .to_string();
+    crate::appearance::replaced_by_status(&mut imported.losses);
     let at = imported.losses.len().min(1);
     imported
         .losses

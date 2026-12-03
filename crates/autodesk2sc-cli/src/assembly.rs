@@ -1086,7 +1086,7 @@ fn from_plan(file: &Path) -> Result<(Plan, Vec<Option<std::path::PathBuf>>, Opti
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
         let is_step = path.to_lowercase().ends_with(".step");
-        let (body, properties, said) = match std::fs::read(dir.join(path)) {
+        let (body, properties, said, appearance) = match std::fs::read(dir.join(path)) {
             Ok(data) if is_step => (
                 Ok(Body {
                     step: String::from_utf8_lossy(&data).into_owned(),
@@ -1097,9 +1097,17 @@ fn from_plan(file: &Path) -> Result<(Plan, Vec<Option<std::path::PathBuf>>, Opti
                 }),
                 Default::default(),
                 Vec::new(),
+                None,
             ),
-            Ok(data) => assembly_design::read_part(data, &name, &Default::default(), usize::MAX),
-            Err(e) => (Err(vec![e.to_string()]), Default::default(), Vec::new()),
+            Ok(data) => {
+                assembly_design::read_part_look(data, &name, &Default::default(), usize::MAX)
+            }
+            Err(e) => (
+                Err(vec![e.to_string()]),
+                Default::default(),
+                Vec::new(),
+                None,
+            ),
         };
         plan.losses.extend(said);
         // (for the parts' histories: the file again, its size and its text's)
@@ -1112,6 +1120,7 @@ fn from_plan(file: &Path) -> Result<(Plan, Vec<Option<std::path::PathBuf>>, Opti
         plan.parts.push(PartDef {
             body,
             properties,
+            appearance,
             bytes,
             step,
             ..PartDef::unread(name, path.to_string())

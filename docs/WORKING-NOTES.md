@@ -478,7 +478,10 @@ SolidCraft behaviour is that of the supported release (CLAUDE.md) unless a line 
 - **Appearances in a design document**: `appearances: {bodies: {"BODY NAME": look}, components:
   {"COMPONENT ID": look}}` at the top, a look `{color: [r, g, b] 0–255, name, opacity}`. An
   importer's `appearances.components` survives `file.import` and `file.save`; `appearance.chain`
-  of every body then resolves to the component's look.
+  of every body then resolves to the component's look. Asked headless: `appearance.chain
+  {target: {body: NAME}}` or `{component: NAME}` gives `active` (`face`, `body`, `component`,
+  `material`) and per step its `look` (`color` as `#rrggbb`, `name`, `opacity`); an `opacity`
+  under 1 is kept as written (tests/test_appearance.py).
 
 ## What an importer plugin can do
 

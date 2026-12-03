@@ -64,7 +64,8 @@ impl Status {
 }
 
 /// `looks` written into `document` as the appearances of those components (one per
-/// component: the first given wins). Appearances already in the document are kept.
+/// component: the first given wins). An appearance the document holds for such a component
+/// (the part's Inventor appearance) is replaced: the option is a view of the import's result.
 pub fn apply(document: &mut Value, looks: &[(u64, Status)]) {
     if looks.is_empty() {
         return;
@@ -78,9 +79,13 @@ pub fn apply(document: &mut Value, looks: &[(u64, Status)]) {
     let components = document["appearances"]["components"]
         .as_object_mut()
         .expect("an object, made above");
-    for (id, status) in looks {
-        components.entry(id.to_string()).or_insert_with(
-            || json!({ "color": status.color(), "name": status.name(), "opacity": 1.0 }),
+    for (i, (id, status)) in looks.iter().enumerate() {
+        if looks[..i].iter().any(|(before, _)| before == id) {
+            continue;
+        }
+        components.insert(
+            id.to_string(),
+            json!({ "color": status.color(), "name": status.name(), "opacity": 1.0 }),
         );
     }
 }
@@ -125,7 +130,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_component_gets_its_status_as_its_appearance_and_one_already_there_stays() {
+    fn a_component_gets_its_status_as_its_appearance_in_place_of_the_one_it_has() {
         let mut d = json!({ "components": [{ "id": 4 }, { "id": 5 }], "appearances": { "components": { "5": { "color": [1, 2, 3], "name": "mine", "opacity": 1.0 } } } });
         apply(
             &mut d,
@@ -139,7 +144,10 @@ mod tests {
             d["appearances"]["components"]["4"],
             json!({ "color": [0, 158, 115], "name": "Inventor import: history matches", "opacity": 1.0 })
         );
-        assert_eq!(d["appearances"]["components"]["5"]["name"], "mine");
+        assert_eq!(
+            d["appearances"]["components"]["5"]["name"],
+            "Inventor import: exact solid, no history"
+        );
         let mut plain = json!({ "features": [] });
         apply(&mut plain, &[]);
         assert!(plain.get("appearances").is_none());

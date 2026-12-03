@@ -30,6 +30,8 @@ pub struct PartDef {
     pub body: Result<Body, Vec<String>>,
     /// The component's properties as the part importer sets them (`model::Part::component`).
     pub properties: Map<String, Value>,
+    /// The part's Inventor appearance (`appearance`); none when its file is not read.
+    pub appearance: Option<crate::appearance::Found>,
     /// Why the part is not placed although its file was found (SolidCraft refuses its
     /// solid, the import's limits do not pay for it): its occurrences are left out for this.
     pub left_out: Option<Leave>,
@@ -59,6 +61,7 @@ impl PartDef {
             file,
             body: Err(vec!["the file is not read".to_string()]),
             properties: Map::new(),
+            appearance: None,
             left_out: None,
             bytes: None,
             work: 0,
@@ -481,15 +484,36 @@ pub fn read_part(
     properties: &iprops::Options,
     solid_limit: usize,
 ) -> (Result<Body, Vec<String>>, Map<String, Value>, Vec<Loss>) {
-    // the stored solid and the properties are all that is taken of the file
-    let file = match crate::container::PartFile::open_segments(&data, None, &[crate::SOLID_SEGMENT])
-    {
+    let (body, properties, said, _) = read_part_look(data, name, properties, solid_limit);
+    (body, properties, said)
+}
+
+/// What one part file gives: [`read_part`], and the part's Inventor appearance (none when
+/// the file cannot be opened).
+pub type PartRead = (
+    Result<Body, Vec<String>>,
+    Map<String, Value>,
+    Vec<Loss>,
+    Option<crate::appearance::Found>,
+);
+
+/// As [`read_part`], with the part's Inventor appearance.
+pub fn read_part_look(
+    data: Vec<u8>,
+    name: &str,
+    properties: &iprops::Options,
+    solid_limit: usize,
+) -> PartRead {
+    // the stored solid, the properties and the styles are all that is taken of the file
+    let wanted = [crate::SOLID_SEGMENT, crate::appearance::SEGMENT];
+    let file = match crate::container::PartFile::open_segments(&data, None, &wanted) {
         Ok(f) => f,
         Err(e) => {
             return (
                 Err(vec![format!("the file cannot be read ({e})")]),
                 Map::new(),
                 Vec::new(),
+                None,
             )
         }
     };
@@ -497,6 +521,7 @@ pub fn read_part(
     let mut source = crate::Source::of(file, solid_limit);
     source.set_properties(properties.clone());
     let (properties, said) = source.component_properties();
+    let look = source.appearance();
     let body = source.reference(name).map(|mut r| {
         // held until the design is handed over: without the room the text grew into
         r.step.shrink_to_fit();
@@ -508,7 +533,7 @@ pub fn read_part(
             tolerance: r.tolerance,
         }
     });
-    (body, properties, said)
+    (body, properties, said, Some(look))
 }
 
 /// How the parts of an assembly are read.
@@ -1430,14 +1455,16 @@ fn read_parts(
             budget::allow(None);
         }
         let name = plan.parts[i].name.clone();
-        let (body, properties, told) = match folder.read(&paths[i]) {
-            Some(data) => read_part(data, &name, &reading.properties, solid_limit),
+        let (body, properties, told, look) = match folder.read(&paths[i]) {
+            Some(data) => read_part_look(data, &name, &reading.properties, solid_limit),
             None => (
                 Err(vec!["the file cannot be read".to_string()]),
                 Map::new(),
                 Vec::new(),
+                None,
             ),
         };
+        plan.parts[i].appearance = look;
         plan.parts[i].work = budget::spent();
         (plan.parts[i].solid, plan.parts[i].grids) = (budget::solid_held(), budget::held());
         plan.parts[i].step = body.as_ref().map_or(0, |b| b.step.len());
@@ -2691,6 +2718,26 @@ pub fn write(plan: &mut Plan) -> Written {
             t.insert("bead_placements".into(), json!(bead_instances.len()));
         }
     }
+    // each part's Inventor appearance as its component's, and that of a changed solid's
+    // part as that component's (MAPPING.md "Appearance")
+    {
+        let of_parts = (0..parts.len()).filter_map(|i| Some((part_id[i]?, i)));
+        let of_changed = used_changed
+            .iter()
+            .zip(&changed_id)
+            .filter_map(|(used, id)| Some(((*id)?, used.as_ref()?.1)));
+        let shown: Vec<(u64, usize)> = of_parts.chain(of_changed).collect();
+        let looks: Vec<(u64, &crate::appearance::Look)> = shown
+            .iter()
+            .filter_map(|&(id, i)| Some((id, parts[i].appearance.as_ref()?.look()?)))
+            .collect();
+        crate::appearance::apply(&mut json, &looks);
+        let told: Vec<(&str, &crate::appearance::Found)> = (0..parts.len())
+            .filter(|i| shown.iter().any(|(_, of)| of == i))
+            .filter_map(|i| Some((parts[i].name.as_str(), parts[i].appearance.as_ref()?)))
+            .collect();
+        losses.extend(crate::appearance::items(&told, &top));
+    }
     losses.push(loss(
         "info",
         "assembly-properties",
@@ -2818,6 +2865,7 @@ mod tests {
                 tolerance: Default::default(),
             }),
             properties: Map::new(),
+            appearance: None,
             left_out: None,
             bytes: None,
             work: 0,

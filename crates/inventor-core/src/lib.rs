@@ -6,6 +6,7 @@
 //! ([`nodes`]) → the neutral model ([`model`], built by the converter) → a writer ([`script`]
 //! or [`document`]). Nothing here touches files or processes.
 
+pub mod appearance;
 pub mod assembly;
 pub mod assembly_check;
 pub mod assembly_constraints;
@@ -120,6 +121,8 @@ pub struct Source {
     /// The file properties (iProperties) and what the user chose for them.
     properties: iprops::Properties,
     properties_options: iprops::Options,
+    /// The active appearance the property sets name ([`appearance::active`]).
+    active_appearance: Option<appearance::Active>,
 }
 
 impl Source {
@@ -136,7 +139,10 @@ impl Source {
     /// to more than `solid_limit` bytes is left alone: the part then has no stored solid
     /// that can be read ([`Source::solid_left_out`]).
     pub fn of(mut file: container::PartFile, solid_limit: usize) -> Source {
-        let properties = iprops::Properties::of(&file.take_property_streams());
+        let property_streams = file.take_property_streams();
+        let active_appearance = appearance::active(&property_streams);
+        let properties = iprops::Properties::of(&property_streams);
+        drop(property_streams);
         let mut solid_left_out = false;
         let mut file_bbox = None;
         let stored = match file.inflated_within(SOLID_SEGMENT, solid_limit) {
@@ -164,7 +170,19 @@ impl Source {
             solid: OnceCell::new(),
             properties,
             properties_options: iprops::Options::default(),
+            active_appearance,
         }
+    }
+
+    /// The part's Inventor appearance with the colour the file defines for it, or why it
+    /// is not known (docs/inventor/MAPPING.md "Appearance").
+    pub fn appearance(&self) -> appearance::Found {
+        let nodes = self.file.segment(appearance::SEGMENT);
+        appearance::read(
+            nodes.as_ref().map(Option::as_deref).map_err(Error::to_string),
+            self.file.release.year,
+            self.active_appearance.as_ref(),
+        )
     }
 
     /// What the design gets of the file properties from now on (the default:
@@ -389,6 +407,8 @@ impl Source {
             bodies: out.bodies,
             metadata,
             component,
+            // (a part inside an assembly: the assembly's writer gives its component the look)
+            appearance: prefix.is_empty().then(|| self.appearance()),
         })
     }
 
@@ -669,6 +689,8 @@ pub fn not_carried_over(part: &model::Part) -> Vec<Value> {
 /// Release, layout status, decoding health, feature counts, the features that are not carried
 /// over ([`not_carried_over`]) and the bounding box of the stored
 /// vertices (`bbox_only`: the weak fallback check, see [`oracle`]) as JSON.
+/// (`appearance`: the part's Inventor appearance as the file defines it, MAPPING.md
+/// "Appearance".)
 pub fn summary(part: &model::Part) -> Value {
     let (r, h, c) = (&part.release, &part.health, &part.counts);
     json!({
@@ -678,5 +700,7 @@ pub fn summary(part: &model::Part) -> Value {
         "features": { "extrude": c.extrude, "revolve": c.revolve, "fillet": c.fillet, "chamfer": c.chamfer, "mirror": c.mirror, "hole": c.hole, "pattern": c.pattern, "import": c.import, "shell": c.shell, "sweep": c.sweep, "loft": c.loft, "split": c.split, "unsupported": c.unsupported },
         "not_carried_over": not_carried_over(part),
         "bbox_only": part.file_bbox,
+        // what the file gives; a design document holds it as its component's appearance
+        "appearance": part.appearance.as_ref().map(appearance::Found::facts),
     })
 }

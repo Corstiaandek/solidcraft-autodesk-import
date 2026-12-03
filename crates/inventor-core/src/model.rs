@@ -33,6 +33,8 @@ pub struct Part {
     /// `component.metadata.set` takes them (`part_number`, `description`, `revision`,
     /// `material`, `properties`: {name: text}); empty when there is none.
     pub component: serde_json::Map<String, serde_json::Value>,
+    /// The part's Inventor appearance (`appearance`); none when it was not asked for.
+    pub appearance: Option<crate::appearance::Found>,
 }
 
 /// The bodies of one step in a part of several bodies (MAPPING.md "Several bodies").
@@ -98,6 +100,8 @@ impl Loss {
     pub fn title(&self) -> &'static str {
         match self.code {
             "param-name" => "Parameter renamed",
+            "appearance" => "Inventor appearance as the colour",
+            "appearance-unknown" => "Inventor appearance without a colour",
             "param-formula" => "Parameter formula replaced by its value",
             "param-text" => "Text parameter not carried over",
             "sketch3d" => "3D sketch carried over without its constraints",
@@ -1098,6 +1102,7 @@ pub(crate) mod tests {
             bodies: Default::default(),
             metadata: Default::default(),
             component: Default::default(),
+            appearance: None,
         }
     }
 

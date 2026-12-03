@@ -498,3 +498,36 @@ mod tests {
         assert_eq!(section_value(0x2e), SectionValue::Guid);
     }
 }
+
+// The styles of a part's segment `PmAppSegment` (FORMAT.md "The part's appearance and
+// material"): where a style's name stands, whether the ids of Inventor's library follow its
+// texts, the bytes between the texts and the colours, the bytes after each colour and after
+// the shininess, and where the segment's first node refers to the part's appearance.
+const STYLE_NAME_AT: [(u32, usize); 3] = [(0, 29), (2011, 25), (2020, 27)];
+const STYLE_LIBRARY_IDS: [(u32, bool); 2] = [(0, false), (2013, true)];
+const STYLE_BEFORE_COLORS: [(u32, usize); 3] = [(0, 4), (2011, 0), (2013, 20)];
+const STYLE_AFTER_COLOR: [(u32, usize); 2] = [(0, 4), (2011, 0)];
+const STYLE_ROOT_AT: [(u32, usize); 2] = [(0, 14), (2011, 10)];
+
+/// The release-dependent numbers of a style node (`appearance`). Read for the release the
+/// file names, 2008 to 2027: not clamped to the releases whose parts are converted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyleLayout {
+    pub name_at: usize,
+    pub library_ids: bool,
+    pub before_colors: usize,
+    pub after_color: usize,
+    pub root_style_at: usize,
+}
+
+impl StyleLayout {
+    pub fn for_year(year: u32) -> StyleLayout {
+        StyleLayout {
+            name_at: pick(&STYLE_NAME_AT, year),
+            library_ids: pick(&STYLE_LIBRARY_IDS, year),
+            before_colors: pick(&STYLE_BEFORE_COLORS, year),
+            after_color: pick(&STYLE_AFTER_COLOR, year),
+            root_style_at: pick(&STYLE_ROOT_AT, year),
+        }
+    }
+}

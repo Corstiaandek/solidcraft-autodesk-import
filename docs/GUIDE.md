@@ -37,7 +37,7 @@ options before you choose the file.
 |---|---|
 | Feature history | Keep if shape is correct (default): the features are rebuilt and checked against the stored solid; when they do not give it, you get the exact solid instead. Always keep: you get the features also when they do not match, to repair them yourself; the body is then not the part as it was in Inventor, and the report says what differs. Leave out (faster): you get the exact solid at once, with the parameters and sketches but no features; for a large part whose import takes too long or fails. For an assembly the option holds for every part. |
 | iProperties | Map to design properties (default): Part Number, Description, Revision Number, Project, Author and Company fill in the design properties of the same meaning (or what your [mapping file](#which-iproperty-fills-what) says), and every iProperty, custom ones included, is kept in the design under its Inventor name. Inventor names only: the same without filling in the design properties. Don't import: none. |
-| Colour by import result | Off by default. When ticked, each part is coloured by how it was imported: green, the history matches the part; yellow, the history could not be checked; orange, the exact solid without history; red, the history differs from the part. |
+| Colour by import result | Off by default. When ticked, each part is coloured by how it was imported, in place of its Inventor appearance: green, the history matches the part; yellow, the history could not be checked; orange, the exact solid without history; red, the history differs from the part. |
 
 To keep your choices, tick **Remember these options** in that dialog: the next time it opens
 with the values you last imported with, and **File › Open** and drag-and-drop then show it too,
@@ -110,9 +110,13 @@ priorities are in [STATUS.md](STATUS.md).
 - **Features:** extrude, revolve, hole, fillet, chamfer, shell, mirror, rectangular and circular pattern, imported and derived bodies
 - **Assemblies:** every part in its place, sub-assemblies followed; joints; cuts and other
   features made in the assembly as the solid they give; weld beads as one solid
+- **Appearance:** each part has the colour and opacity of its Inventor appearance, read from
+  the part's file, under the appearance's name; the report names it. No option: change or
+  remove it in SolidCraft like any other appearance
 
 ## Not yet
 
 Sweep, loft, surface features, sheet metal, emboss, face draft; features made in an assembly as
 editable features; assembly constraints in the plugin (the command-line tool writes them);
-drawings.
+drawings. Of an appearance: its image (wood grain, textures), an appearance given to single
+faces or bodies, and one given to a part in an assembly only.

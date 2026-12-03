@@ -898,6 +898,16 @@ impl Guest for Plugin {
                 status_colors::item(&looks, name, false),
             );
         }
+        // the part's Inventor appearance: what its component got of it, after the legend
+        if let Some(found) = &checked.part.appearance {
+            let mut told = [inventor_core::appearance::item(found, name)];
+            if look.is_some() {
+                inventor_core::appearance::replaced_by_status(&mut told);
+            }
+            let at = outcome.loss.len().min(if colors { 2 } else { 1 });
+            let [told] = told;
+            outcome.loss.insert(at, told);
+        }
         let bytes = if outcome.design == Design::ExactBody && exact_bytes.is_some() {
             // the sketches of the design as it is now: one SolidCraft refused is not in it;
             // and its colour
