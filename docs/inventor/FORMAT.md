@@ -2140,7 +2140,8 @@ iProperties; their FMTIDs and the name stored in each (property 255):
 
 5 parts store no name and no dictionary in these four (the FMTID is there). The other sets
 are data of Inventor and its add-ins, not iProperties: `bb586990` "_Private Model
-Information" (all parts; colour style XML, counters), `d861fb30` "Design Tracking Control"
+Information" (all parts; the active appearance as XML, "The part's appearance and material"
+below; counters), `d861fb30` "Design Tracking Control"
 (all parts; save times, ids, build number), `02657684`/`c80cd01b` date migration marks,
 `b9600981` "Content Library Component Properties" (1663), `0885ca11` "Model Information"
 (880), Content Center, iLogic, frame and piping sets (under 200 parts each). The standard
@@ -2219,6 +2220,109 @@ of the parts have at least one (up to 30). Text (14371 values), f64 (226), s32 (
 FILETIME (113); 2 values have no name in the dictionary. In 50 parts the dictionary names
 ids that have no value (custom properties that were deleted, by the look of it); 2045 parts
 have at least one custom value.
+
+### The part's appearance and material (`PmAppSegment`)
+
+A part holds the definition of the appearance and of the material it uses, colour included:
+the name alone is not all the file has. Surveyed on all 17 716 parts of the corpus
+(2026-12-03): 28 are no readable compound file, 10 (all of release 2007) have no
+`PmAppSegment`; in each of the other 17 678 the part's appearance is found with its colour
+(2008 to 2010: 29, 2011 to 2027: 17 649, every part of every release).
+
+**Which appearance is the part's.** Two places say it:
+
+- The property set `bb586990-af3e-11d3-95a9-00a0c9b6e37a` ("_Private Model Information"),
+  property 16, UTF-16 text (type 31), an XML fragment:
+  `<PartActiveColorStyle><Category>Default</Category><StyleName>Copper - Polished</StyleName><Protein><MaterialId>Metal-021</MaterialId><Scale>1.000000</Scale><Rotation>0.000000</Rotation></Protein></PartActiveColorStyle>`.
+  In every part of 2011 to 2027 (17 652), in none of 2008 to 2010. `StyleName` is the name
+  Inventor shows, in the language of the installation that saved it (`Default`, `Vorgabe`,
+  `Padrão`, `Semipolido`); `MaterialId` the id of the appearance in Inventor's library
+  (`InvGen-071`, `Metal-045`, or four groups of hex digits for a user's own); `Category` a library category (`Miscellaneous`
+  7753, `Default` 5450, `Metal/Steel` 1586, empty 862); `Scale` and `Rotation` of its image,
+  written with the decimal sign of the saving system (a comma in 3282 parts). Design
+  Tracking 72 holds the same name (section 7 above).
+- The first node of `PmAppSegment` refers to a style node (below). It is the same
+  appearance in 17 617 of the 17 649 parts that have both. In 14 the property set gives the
+  name in another language than the style node has (`Semipolido` / `Semi-Polished`,
+  `Vorgabe` / `Default`) and the library ids agree. In 17 the two differ and the file holds
+  a style of the name the property set gives (`Turquoise`, `Red`, `Clear - Green 1` against
+  `Default`); the thumbnails of three of them (`Base1.ipt`, `TapaE.ipt` of
+  `ShoDavid__Dispensador_Alcohol_Gel_CAD`, `472-3952-Inside Rear Panel Pattern.ipt`) show the
+  property set's appearance. So the property set says what the part looks like; what the
+  reference then means (the material's own appearance, by the look of it) is not shown.
+  In 2008 to 2010 the reference is all there is, and the thumbnails of three parts
+  (`472-7359.ipt` blue, `conrod-bush.ipt` gold, `crank.ipt` steel) show its colour.
+
+**The segment's first node `11fbeccd`** (55 bytes; 47 in 2012 to 2015, 51 in 2011): u32 0,
+u16 1, (2008 to 2010: u32 6), then references, each with the top bit set: the part's
+material (a node `6759d86e`), the style (`6759d86f`), then nodes of other settings
+(`2ae52c91`, `6b4c0c42`, `ba93bb36`: lengths and angles as text, `6.35 mm`, `5 deg`;
+`3235a9b8`; `e454fa4d`: line styles, `Visible Edges:ISO`; `37186901`: text styles with font
+names; `42a65daa`; `d4227e2d`), not decoded.
+
+**A style node `6759d86f`** (an appearance; from 1 to about 200 in a part: the ones it uses, or a whole
+library copied in by its template; 617 different names are active in the corpus). All
+nodes of the segment have 4 more bytes after their first 6 in 2008 to 2010, and 2 more from
+2020, so the name starts at byte 29 (2008 to 2010), 25 (2011 to 2019), 27 (2020 to 2027);
+the u32 before it has the top bit set (`16 00 00 80`, `17 00 00 80`). From there:
+
+1. text16 name (`Copper - Polished`); text16 what kind of material it is, in words (`Metal.`,
+   `Generic material.`, empty before 2013); u16 0; text16 its key in the style library,
+   `1:` + the library's name + a line feed (`1:Copper (New/Polished)\n`: the old name where
+   Inventor renamed a style).
+2. From 2013: text16 (empty, or a GUID as text); text16 the library id (`Metal-021`: the
+   `MaterialId` of the property set; empty in some); text16 a GUID as text
+   (`AFEFC330-5E61-4E24-814F-AE810148B79D` in nearly all); u16; u16 (2); 16 bytes.
+   2008 to 2010 instead: one u32 (0x41, 0x4d, 0x5d, 0x75 seen). 2011, 2012: nothing.
+3. Four colours, each four f32 red, green, blue, alpha from 0 to 1: ambient, **diffuse**,
+   specular, emissive; then f32 shininess (0 to 100). In 2008 to 2010 a u32 (0x10) follows
+   each colour and a u32 (0x54) the shininess. The diffuse colour is the one the part is
+   shown in (the thumbnails above; `Copper`: ambient 0.561 0.333 0.220, diffuse 0.659 0.349
+   0.126, specular 0.718 0.440 0.260, emissive 0.098 three times, shininess 60) and its
+   alpha the opacity (`Glass` 0.15, `Blue (Clear)` 0.5, `Lexan (Smoked)` 0.2; under 1 in
+   313 active appearances).
+4. text16 the image laid over the colour, empty in most (`surfaces\Cork.bmp`,
+   `Woods & Plastics.Finish Carpentry.Wood.Cherry.png`): named by 433 active appearances,
+   the diffuse colour is white in 259 of them. The image itself is not in the file.
+5. Not decoded: f32 1.0, f32 100.0, f32 1.0, more numbers, f64s, and in 509 more active
+   appearances a second image name further on (`Metals.Ornamental Metals.Aluminum.Brushed.Random.png`
+   in a dark grey paint: a relief pattern, by the look of it), a text `Default` or a
+   category (`Metals`, `Miscellaneous`), and from 2017 a block with the diffuse colour once
+   more among f32 −1.0.
+
+The names of a part's style nodes differ in all but 9 parts. A node `fda6d020` lists the
+names of the styles of one kind with a number each (text8 `Colors`, `Materials`, `Lighting`,
+`Dimension`, ...); `6759d870` lists those kinds.
+
+**A material node `6759d86e`**: the same header and texts as a style (name `PVC-Piping`,
+description `Polyvinyl chloride`, library key, from 2013 the library id `MaterialInv_056`),
+then from 2013 f64s that start with the density in g/cm³ (1.4; `Steel`: 7.85, then 210 and
+0.3, Young's modulus in GPa and Poisson's ratio by their values); the rest and the layout
+before 2013 are not decoded. Its name is the material of Design Tracking 20 in the parts
+looked at (`Generic` 8842, `Steel, Mild` 610, `Steel` 587); the two were not compared on
+the corpus.
+
+**One value from Inventor's API**, for `MIDWAY JOB LABEL.ipt` (2016, not in the corpus;
+appearance `Copper - Polished`): colour 80, 80, 80, opacity 1. The file's diffuse colour is
+0.737, 0.314, 0.184 (188, 80, 47), and the part's thumbnail is copper orange: the green
+channel agrees, the other two of the API value do not match what the part looks like.
+
+**Appearances of single faces and bodies** (noted, not decoded further): in the stored
+solid, an attribute `NMx_FFColor_Entity-NamingMatching-attrib` (to 2022) or
+`ATTRIB_CUSTOM-attrib` with the text `INV_NMX_FACE_COLOR_ATTRIB` (from 2024) on a face,
+after the five common fields: s32 version, s32 2, s32 0, then a text, the name of a style
+(`Anodized - Black`, `120,120,128`, also `Default`), s32s. 52 of 274 parts sampled hold such
+attributes; whether the style of that name in `PmAppSegment` gives the face's colour, and
+which of them differ from the part's appearance, is not checked. Solids brought in from
+other formats carry `rgb_color-st-attrib` on bodies, lumps or faces: three f64 from 0 to 1
+(6 of the 274).
+
+**In an assembly**: `AmAppSegment` starts with a node `c5966b59` (10 bytes) and holds
+style nodes `6759d86f` in 138 of 150 assemblies sampled, often one (`Default`, or one no part
+of the assembly has, `Red (Chilli)`: an appearance given in the assembly, by the look of
+it). The document nodes of `AmRxSegment` (section 8 "Occurrences") hold the appearance name
+of each referenced part as the assembly last saw it. Where an occurrence is given another
+appearance than its part's is not found yet.
 
 ## 8. Assemblies (`.iam`)
 
@@ -3756,6 +3860,21 @@ as it stands are in `docs/STATUS.md`.
   decoded; a check that does not come from the matrix.
 - **The two fishing rod assemblies** (`Autodesk fishing rod` set): in run 46 their centre of
   mass was off by 40 mm, not looked at; not known whether that has since been resolved.
+
+### Appearances
+
+- **Faces and bodies with an appearance of their own** ("The part's appearance and
+  material"): the attributes are found, their link to a colour is not checked. A part whose
+  faces all name `Default` may show no override at all: compare with the thumbnail.
+- **An occurrence's appearance in an assembly**: not found. Leads: the style nodes of
+  `AmAppSegment`, the occurrence nodes of `AmRxSegment` beside the placement.
+- **The reference of the app segment's first node to a style** where it differs from the
+  active appearance (17 parts): the material's appearance?
+- **The second image of a style** and the numbers after the colours (roughness, reflection,
+  the image's scale) are not decoded; SolidCraft's appearance takes PBR values they might
+  give.
+- **Parts of release 2007 and older** have no `PmAppSegment` (10 parts): where their style
+  is kept is not looked at.
 
 ### Releases
 
