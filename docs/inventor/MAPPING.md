@@ -1587,14 +1587,57 @@ import: every error of the host inside them falls back to the design from before
 Not done by the helps: a part whose stored solid the reader cannot carry over is not staged
 at all (history unchecked), so a failed feature in it is neither seen nor named.
 
+### Appearance: the part's colour
+
+Each part's component gets the part's Inventor appearance as its SolidCraft appearance
+(`inventor_core::appearance`): `appearances.components["ID"] = {color, name, opacity}`
+(WORKING-NOTES), `name` the appearance's name as Inventor shows it, `color` its diffuse colour
+(each channel × 255, rounded), `opacity` its alpha. The colour is read from the file, never
+taken from the name (FORMAT.md "The part's appearance and material"):
+
+1. The appearance the part's property set names as active, and the style node of that name.
+2. No style of that name: the style the app segment refers to, when its library id is the
+   one the property set gives (the name is written in another language than the style's);
+   the appearance keeps the name the property set gives.
+3. No active appearance named (releases up to 2010): the style the app segment refers to.
+4. Otherwise the colour is not known: nothing is set and the report says so
+   (`appearance-unknown`, info, with the name and the reason: no app segment, a style that
+   cannot be read, no definition of that name or library id). No table of names stands in.
+
+Always on, no import option: the colour is a fact of the file like the solid, the form stays
+as short as it is, and the appearance is changed or removed in SolidCraft like any other.
+
+- A part alone: `document::write` sets it for the part's one component, so the history, the
+  exact body and the sketches-only design all hold it. The report's item `appearance` (info,
+  after the first item and the legend) names the appearance, its colour as `#rrggbb`, the
+  opacity when it is under 1, and how it was found when not by name.
+- An assembly: each part's component the appearance of its part file, and the component of
+  a changed solid that of its part; the weld beads and the assembly's own components none.
+  One item `appearance` lists the appearances with how many parts have each (the 12 most
+  used), one `appearance-unknown` per reason names the parts without.
+- An appearance with an image (wood, textured plastics): the colour stored with it is set
+  (often white, the image carries the look) and the item names the image as not carried
+  over.
+- With `status_colors` on, its colours replace the appearances (the option is a view of the
+  import's result) and the items say that the appearances are not shown.
+- Not looked at, and said in the item: an appearance of a single face or body (stored with
+  the solid's faces, FORMAT.md), and one given to a part in an assembly only.
+- The command line: a design document (`--emit document`, `--as-plugin`, an assembly) holds
+  it; the command script, which the check uses, does not set it. The report's `appearance`
+  (name, colour, opacity, image, how found; or `unknown`) says what the file gives in every
+  mode, and `autodesk2sc part.ipt --appearance` prints it alone. `appearances` is left out of
+  the key of a kept answer (`--cache`): it changes no body.
+- The material's physical values (density and more, in the material node) are not taken from
+  the app segment; the material's name and density come from the iProperties as before.
+
 ### Colours by import result (option `status_colors`)
 
 Owner's decision, 2026-11-25, off by default: the import form's checkbox "Colour by import
 result" (`status_colors`, boolean; missing or null = off, anything else is refused). With it
 on, each part's component gets an appearance that says how the part came in
 (`inventor_core::status_colors`), written as `appearances.components["ID"] = {color, name,
-opacity: 1}` (WORKING-NOTES), so every placement of the part shows it; an appearance already
-in the document is never replaced. Okabe-Ito colours, told apart with the common colour
+opacity: 1}` (WORKING-NOTES), so every placement of the part shows it, in place of the part's
+Inventor appearance ("Appearance: the part's colour"). Okabe-Ito colours, told apart with the common colour
 blindnesses; a traffic light from "nothing to do" to "do not trust":
 
 | status | colour | name of the appearance | a part alone (first report item) | a part in an assembly |
