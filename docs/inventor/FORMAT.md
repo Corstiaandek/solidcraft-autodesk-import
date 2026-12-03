@@ -120,12 +120,50 @@ every release seen; read it from the end.
 | Type | Layout |
 |---|---|
 | `90874d26` parameter | header B; text16 name; 4 bytes; reference unit; reference `formula`; f64 nominal; f64 `value` (the evaluated value) |
-| `f8a77a04` formula: a number | 6 bytes; reference; f64 value; u16 |
-| `f8a77a05` formula: another parameter | 6 bytes; reference; reference `operand` (a parameter) |
+| `8367b125` text parameter | header B; text16 name; u32; text16 `text`; nothing after it |
+| `f8a77a04` formula: a number | 6 bytes; reference `unit`; f64 value (cm, radians or plain); u16; 4 bytes (24 bytes) |
+| `f8a77a05` formula: another parameter | 6 bytes; reference `unit`; reference `operand` (a parameter; 14 bytes) |
+| `f8a77a06` + , `f8a77a07` − , `f8a77a08` × , `f8a77a09` ÷ | 6 bytes; reference `unit`; reference left; reference right (18 bytes) |
+| `f8a77a0c` minus sign, `f8a77a0d` brackets | 6 bytes; reference `unit`; reference `operand` (14 bytes) |
 | `f8a779fd` unit | 6 bytes; numerator: u16 3, u16, u32 count, 4 bytes if count > 0, then count u32 node numbers (top bit clear) of unit factors; denominator: the same again; 5 bytes |
 
-Other formula node types exist (`f8a77a03`, `06`, `07`, `08`, `09`, `0c`, `0d`: operators, functions)
-and are not decoded.
+**Formulas** (2026-12-03, the 17649 readable parts of the corpus of releases from 2010; they
+reach to 2027). A
+parameter's `formula` is the root of a tree. The references between the nodes of a tree
+(`unit`, left, right, `operand` of a sign) have the top bit clear; the reference of `f8a77a05`
+to its parameter has it set. Every value in the tree is in cm, radians or plain, as the
+parameters' values are, so a tree worked out as it stands gives the parameter's `value`.
+
+- Roots: a number 352347, another parameter 40828, ÷ 10440, × 5003, minus sign 3337, − 2707,
+  + 2668, a function `f8a77a03` 1511, brackets 276.
+- Which operator a type is was found by working out every root whose two operands are
+  numbers or parameters and comparing with the parameter's `value` (within 1e-9): `06` fits +
+  in 2009 of 2009 (154 of them also −, an operand being 0), `07` fits − in 1127 of 1127, `08`
+  × in 4468 of 4468, `09` ÷ in 6742 of 6742; none fits nothing. `0c` over a number or a
+  parameter gives the negated value in 3028 of 3250 and the value itself in the other 222 (all
+  zero); `0d` gives the value in 251 of 251, so it changes nothing: taken as brackets.
+- `f8a77a03` is a function: 6 bytes; reference `unit`; a kind-2 list of its arguments; u32
+  (3, 0x14, 0x1a seen: which function). `f8a77a0b` has the layout of an operator with two
+  operands (6 nodes in 3 files; a power, presumably). Neither is decoded.
+- The u16 after a number's value: 0 in 178947 numbers, then 1, 2, 0xffff, 3, 6, 8, 4; not
+  decoded (which unit the number was typed in, presumably: `tag_length = 5.25 in` has 2 and
+  the value 13.335).
+- Releases up to 2008 write longer nodes (a number 28 bytes, a reference 22, an operator
+  34): not decoded.
+- Shown by `MIDWAY JOB LABEL.ipt` (issue 2, release 2016; the reporter's own export of the
+  part names the formula): `d15 = tag_width / 2 ul` is a `09` whose left is an `05` to
+  `tag_width` and whose right is the number 2 with a unit of the one factor `5f9d0023`; the
+  unit of the `09` itself has `624120bc` over `5f9d0023`.
+
+**Text parameters** (the same day and parts). A parameter whose value is a text is a node of
+its own type, `8367b125`, not a `90874d26`: 452 nodes in 52 parts (releases 2016, 2017, 2020 to
+2022, 2024 to 2026), every one read to its last byte by the layout above. The u32 between
+name and text is 0 in 438 and 1 in 14 (not understood). 184 texts are empty. No name occurs
+twice in a part, none is also the name of a `90874d26`. The file holds the text as it was at
+the last save: the export of the issue's part, made later, shows other texts for the same
+names (`JOBNUM` `F-6803` against the file's `F-6802`); the newer ones are nowhere in the file.
+Most of the corpus's text parameters are `Finish<N>_Appearance` and `Finish<N>_Comment` of
+releases 2025 and 2026 (written by the program itself, by the look of it).
 
 A parameter's value is stored in cm or radians whatever its unit. What the unit measures follows
 from the type of its factor when the numerator has one factor and the denominator none:
@@ -135,7 +173,11 @@ from the type of its factor when the numerator has one factor and the denominato
 | `624120bc`, `f8a779f5`, `f8a779f6` | length | sketch distances; values that are round in mm or in inches |
 | `5c30cdf0`, `5c30cdf6` | angle | angle dimensions, tapers; values that are round in degrees |
 | `5f9d0022` | a plain number | values are small integers (counts) |
-| `5f9d0023`, `f8a779f1`, `5c30cdf2`, `5f9d0025` | not known | |
+| `5f9d0023` | no unit (`ul`), as the unit of a number inside a formula | the `2 ul` of the issue's `tag_width / 2 ul`; the one factor of 41512 numbers in formulas (the fourth most frequent after `f8a779f5` 220171, `5c30cdf6` 81092 and `f8a779f6` 56723), 32052 of them whole numbers |
+| `f8a779f1`, `5c30cdf2`, `5f9d0025`, `f8a779f3`, `f8a779f7` | not known | `5c30cdf2` is the one factor of 1554 numbers in formulas |
+
+Whether a **parameter** whose own unit is the one factor `5f9d0023` is a plain number too has
+not been looked at (the importer writes such a parameter as a length).
 
 ### Sketch
 
@@ -265,6 +307,60 @@ The stored 2D geometry of a reference curve is the projection of the whole sourc
 sketch normal, as the edge was when the sketch was last worked out. A circular edge whose plane
 is perpendicular to the sketch is stored as a line across the circle (a reference line whose
 name table entry names a sketch circle); an arc seen that way as the line of its whole shadow.
+
+### 3D sketches
+
+(2026-12-03; the 460 parts of the corpus with a `3ae9d8da`, 1142 sketches, releases 2009 to
+2026. Ground truth for one of them: the reporter's export of `MIDWAY JOB LABEL.ipt`, issue 2,
+whose 214 lines and 3 arcs agree with the bytes within the export's six decimals.)
+
+| Type | Layout |
+|---|---|
+| `3ae9d8da` 3D sketch | header AS; u32 (the number of entities of one kind? 654 in the issue's part, which has 654 `4f240e1c`); kind-8 list of references `entities`; 8 bytes; 6 × f64: the box of its geometry, least corner then greatest (cm). 56 bytes after the list in 1134 of 1134 sketches; the 8 sketches of release 2009 have a list of another kind and are not read |
+| `ce52df3e` point | header B; u32 entity flags; u32 0; reference `sketch`; from release 2018 a u32; 3 × f64 position (cm, in the part); kind-2 list: the curves that end here; kind-2 list: the arcs centred here |
+| `8ef06c89` line | header B; u32 flags; u32; reference `sketch`; from 2018 a u32; kind-2 list `points`: its two ends first, then points that lie on it (43 lines have 3, 41 have 4); 3 × f64 start; 3 × f64 the vector from start to end (not a unit vector); u8: 1 (0 in the 25 lines without points, which are not segments) |
+| `c1a45d98` line with its middle | as `8ef06c89`; `points` are its two ends and the point at its middle. 1193 in 43 parts (the segments of harness and tube-and-pipe routes), flags 0x4000001 in every one; the ends lie at start and start + vector and the third point half-way in 1193 of 1193 |
+| `9e43716a` arc or circle | header B; u32 flags; u32; reference `sketch`; from 2018 a u32; kind-2 list `points`: its two ends; 3 × f64 centre; 3 × f64 normal (unit); 3 × f64 the direction of angle 0 (unit, square to the normal); f64 radius; f64 start angle; f64 end angle (radians); reference to the centre point |
+
+- These are the node types of the work point, the axis and the circle of a constraint's
+  geometry copy; in a 3D sketch they are told by their place in the sketch's list and by the
+  reference to the sketch. The reference stands 8 bytes after header B in every release
+  (18551 of 18551 points, 6323 of 6323 lines and 184 of 184 arcs read to their last byte
+  this way, releases 2012 to 2026).
+- **An arc runs counter-clockwise about its normal** from the start angle to the end angle:
+  the point at angle t is centre + radius × (cos t × direction + sin t × (normal ×
+  direction)). The two points of its list lie at the start and the end angle in 181 of 181
+  arcs (within 1e-6 cm); the 3 with a sweep of 2π are circles. No sweep is negative or
+  above 2π. The centre point named last is there in 54 of 184.
+- **A line** runs from its start to start + vector; its first two points lie there in 6295
+  of 6298 (the 3 others: a line of length 0 and two whose points lie elsewhere, in a part
+  whose sketch did not solve, presumably).
+- A point's two lists name the curves that use it. The end points of every line and arc are
+  entities of the sketch too (the issue's sketch: 437 points for 217 curves); the program
+  does not show them as points of their own (the reporter's export lists the 217 curves
+  only).
+- Entity flags seen: points 0 (9873), 0x840 (4135), 0x40 (3962); lines 1 (3746), 0x841
+  (2026), 0x4000021, 0x4000001. 0x40 is the reference bit of 2D entities (section "Sketch");
+  the others are not understood.
+- **Other entities of the list, not decoded.** Geometry (the reference to the sketch 8 bytes
+  after header B, flags like those of points and lines): `7c44abde` a spline (1008 in 146
+  parts; 631 to 647 bytes for the smallest: degree, knots, weights and control points in
+  arrays as a 2D spline has them, with three coordinates); `0b86ad43` (545 in 101 parts: two points and 7 bytes, no geometry of its own;
+  flags 0x41, so a curve taken from the model, presumably); `9e43716b` (26 in 13 parts: two
+  points, a centre, directions and four numbers, the last two angles: an arc of an ellipse
+  or a bend, presumably); a plane `ce52df42` (52 in 12 parts). Constraints and dimensions
+  (header A, s32 −1, a reference, a kind-2 list of the entities, u8, the reference to the
+  sketch, two kind-6 lists): `c5538931` two entities, a point and a curve it lies on (11978,
+  two for each line and arc); `4f240e1c` one entity (9297 in 17 parts; one for each point and
+  curve of the issue's sketch: fixed in place, presumably); `0e8c5360`, `48c52258`,
+  `10b6adef`, `63266191`, `7457bb19`, `33ec1003`, `3384e515` (ends with a text16 GUID),
+  `b71cbec9`, `d13107fe`, `de818cc0`, `e8d30910`, `2574c505`, `93a7da91`, `6a3eea31`,
+  `e00b8846`, `f94ff0d9`, `1c0758c6`.
+- 22 sketches are empty. The largest hold 16200, 6075 and 2928 entities.
+- A `3ae9d8da` that is not an entry of the history is not looked at: 857 of the 1142
+  sketches are entries. The others stand under another entry, such as the `Repaired
+  Geometry1` of an imported model (the fixture `INV_nist_ftc_07`; the three largest sketches
+  of the corpus, `NONE_69.ipt` and `__LowerArm__product-name_30.ipt` among them).
 
 ### Labels
 
@@ -3604,6 +3700,17 @@ as it stands are in `docs/STATUS.md`.
   front of it 24 (24) / 49; extrude profile empty or not found 17 (12) + 13 (5) / 52 + 27;
   chamfer refused 17 (9) / 52; shell with a thickness per face 10 (2) / 16. 263 DIFFERS parts
   had no feature-level loss at all.
+- **Text in a sketch** (`MIDWAY JOB LABEL.ipt`, issue 2: `Extrusion2` cuts three texts 0.5 mm
+  into a plate; its profile comes out empty and the stored solid has 3451 faces). Each text
+  is a sketch entity `1fbb3c01`: header A, 2 × f64 where it stands (cm; the export's
+  `origin`), numbers, then a text16 of the words with marks of their font
+  (`\F29;JOB# F-6802 ...`), the texts of the parameters it names already put in. Beside
+  each stand a `7a98ad0e` (two empty kind-6 lists, a u32, then 8 references: the four lines
+  and four points of the text's frame; an f64 1.0) and a `2510347f` (two references: a
+  point and the text). The
+  outlines of the letters are not sketch curves: the profile would have to be made from the
+  words and the font (SolidCraft has `sketch.text`, with `text_expression` over text
+  parameters). Not decoded: which parameters a text names, font, height, alignment.
 - **Bodies** (run 31, the body list `0e6870ae` read after header B): a named body that a cut
   left in pieces loses its name (asked of the stored history only for the last step on it); a
   mirrored new-body step keeps its copy apart; profile regions that meet at one point are
