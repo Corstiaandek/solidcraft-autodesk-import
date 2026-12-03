@@ -63,6 +63,50 @@ SolidCraft behaviour is that of the supported release (CLAUDE.md) unless a line 
     is not faster). Parts with such curves are TIMEOUT candidates at 300 s; with `--timeout 2400
     --retry-timeouts` most finish.
 
+### Parameters, text parameters and 3D sketches
+
+- **A text parameter** is `parameters.add {name, expression: TEXT, unit: "text"}`; in a
+  document it is not in `params` but in a list of its own:
+  `{"format": "solidcraft/75", "name": "d", "units": "mm", "params": [], "features": [],
+  "text_params": [{"name": "JOBNUM", "text": "F-6802"}]}`. An empty text is taken. Names are
+  one set with the number parameters' (a second `A` is refused; so are unit and function
+  names).
+- `parameters.add` with `unit: "text"` trims the text and takes one pair of quotes off when
+  the text starts and ends with the same kind and holds no other of that kind (`"quoted"` →
+  `quoted`, ` a ` → `a`, `""` → empty). Between quotes of a kind the text does not hold it
+  is kept as it is, spaces at the ends too (`"say 'x' "`, `'5" pipe'`). A document's `text`
+  is taken as written.
+- **`document.inspect` and `eval` do not list text parameters** (their `params` are the
+  numbers only); `parameters.list` does: `{"name", "text", "unit": "text", "value": null}`.
+- **Expressions keep units** as a product of powers: with `a`, `b`, `c` lengths, `al` an angle
+  and `n` a plain number, `a / 2`, `a * b / c`, `n * 5 mm`, `a * (al / 90 deg)` are lengths,
+  `a / b` and `a / 1 mm` plain numbers, `al / 2 + 10 deg` an angle, the same in a script (with
+  and without `unit`) and in a document (30 expressions tried, all as worked out by hand).
+  Inventor's `ul` has no word: a number without a unit is written bare (`tag_width / 2`).
+- **A bare number without `unit` is a length in a script**: `parameters.add {name: "k",
+  expression: "3 / 2"}` gives 1.5 mm; with `unit: ""` it is the plain 1.5.
+- **A 3D sketch** is `sketch.create3d {name}`, then `sketch.line3d {points: [[x,y,z], ...]}`
+  (2 to 500 points, one line a segment), `sketch.arc3d {start, through, end}`,
+  `sketch.spline3d {points}` (through fit points; `sketch.spline3d.control_point` was not tried),
+  `sketch.point3d {point}`, `sketch.finish`; world points in mm. There is no full circle. In a
+  document it is a sketch on the XY origin plane whose `sketch` has `"view": {"three_d":
+  true}` and `wires`:
+  `{"id": "w1", "fit": [[0,0,1.5],[10,20,30]], "pts": [[0,0,1.5],[10,20,30]], "space":
+  "component"}` a line; a point is the same with one point and the id `q1`; an arc adds
+  `"arc": {"center", "start", "end", "normal", "radius"}` with `fit` = start, a point on it,
+  end. `id`, `fit` and `pts` are needed ("damaged design: 3D curve arrays, ids or coordinate
+  spaces are invalid" without `pts`); `space` and `view` are not. The arc runs
+  counter-clockwise about `normal` from `start` to `end`.
+- **`pts` is what is drawn, and SolidCraft keeps it as written**: an arc given with its three
+  `fit` points as `pts` stays a corner of two segments through save and edit. `sketch.arc3d`
+  writes points a step of 2·acos(1 − 0.001 mm / radius) apart (50 segments for half a turn of
+  radius 2 mm, 497 of radius 200 mm); the importer writes the same.
+- **Ends that meet are tied in a script, not in a document**: `sketch.line3d` commands of
+  two points each leave the issue-2 sketch (214 lines, 3 arcs) with 627 degrees of freedom,
+  the same curves as `wires` of a document with 1311 and no `wire_constraints`.
+- **A script takes longer for each 3D curve the more there are**: 500 `sketch.line3d` 0.6 s,
+  4000 37 s (16000 as `wires` of a document open in 0.2 s).
+
 ### Features
 
 - A script stops at the first refused command; a document opens and marks what cannot build.
@@ -1471,6 +1515,12 @@ loop".
 ## Process traps
 
 ### Tools, cache and reports
+
+- **A change to what every script says asks SolidCraft again for those parts, the slow ones
+  too.** Parameter formulas written as formulas changed the script of about one part in three
+  (284 of the 869 of a 5 percent sample: 20 minutes at 3 jobs). A part whose kept answer came from a long
+  `--only-timeouts` pass is TIMEOUT again at 300 s (`MountPlates.MASTER.ipt`: 1086 s, the same
+  numbers): compare such a part only after that pass.
 
 - `tools/check.py` takes the importer from `AUTODESK2SC`: copy `target/release/autodesk2sc` to
   scratch and point `AUTODESK2SC` at the copy for a background run, then the next `cargo build`
