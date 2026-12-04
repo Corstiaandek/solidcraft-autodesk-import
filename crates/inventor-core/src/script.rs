@@ -603,6 +603,30 @@ pub fn write(part: &Part, name: &str) -> Vec<Value> {
                     json!({ "bodies": r.bodies, "name": r.name }),
                 ));
             }
+            Step::SheetRule(r) => {
+                out.push(command(
+                    "sheet.manage_rules",
+                    json!({
+                        "name": r.name,
+                        "thickness": r.thickness,
+                        "bend_radius": r.bend_radius,
+                        "active": true,
+                    }),
+                ));
+            }
+            Step::SheetBase(f) => {
+                let mut params = object(json!({ "name": f.name, "type": "base" }));
+                if let Some(sketch) = &f.sketch {
+                    params.insert("sketch".into(), json!(sketch));
+                }
+                if !f.profiles.is_empty() {
+                    params.insert("profiles".into(), json!(f.profiles));
+                }
+                if f.flip {
+                    params.insert("flip".into(), json!(true));
+                }
+                out.push(command("sheet.flange", Value::Object(params)));
+            }
             Step::Shell(s) => {
                 let mut params = Map::new();
                 params.insert("faces".into(), json!(s.faces));

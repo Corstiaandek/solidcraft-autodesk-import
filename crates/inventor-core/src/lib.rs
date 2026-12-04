@@ -363,7 +363,7 @@ impl Source {
             brep::read_around(parsed.map_err(reasons)?, node, index)
                 .map_err(|blocked| reasons(&blocked))
         };
-        let convert = |inert: &std::collections::HashSet<u32>| {
+        let convert = |inert: &std::collections::HashSet<u32>, living: bool| {
             convert::Converter::new(
                 &nodes,
                 solid,
@@ -377,39 +377,63 @@ impl Source {
                 inert,
             )
             .with_parameter_prefix(prefix)
+            .with_living_sheet(living)
             .run()
         };
-        let mut out = convert(&Default::default());
-        // a split that is carried over although the history kept with the stored solid proves
-        // that it left the solid as it was: SolidCraft would refuse it (its tool cuts nothing
-        // off), so the part is converted again without it (MAPPING.md "Split")
-        let inert = self.solid_effects(&mut out.features, &out.unlisted, &mut out.losses);
-        if !inert.is_empty() {
-            out = convert(&inert);
-            self.solid_effects(&mut out.features, &out.unlisted, &mut out.losses);
-        }
-        let (features, mut losses) = (out.features, out.losses);
+        let converted = |living: bool| {
+            let mut out = convert(&Default::default(), living);
+            // a split that is carried over although the history kept with the stored solid
+            // proves that it left the solid as it was: SolidCraft would refuse it (its tool
+            // cuts nothing off), so the part is converted again without it (MAPPING.md "Split")
+            let inert = self.solid_effects(&mut out.features, &out.unlisted, &mut out.losses);
+            if !inert.is_empty() {
+                out = convert(&inert, living);
+                self.solid_effects(&mut out.features, &out.unlisted, &mut out.losses);
+            }
+            out
+        };
         // the file properties, after everything the conversion says (MAPPING.md "File properties")
         let (metadata, component, said) =
             iprops::metadata(&self.properties, &self.properties_options);
-        losses.extend(said);
-        Ok(model::Part {
-            release: file.release.clone(),
-            layout: file.layout.status.clone(),
-            health: nodes.health(),
-            counts: out.counts,
-            parameters: out.parameters,
-            text_parameters: out.text_parameters,
-            steps: out.steps,
-            features,
-            losses,
-            file_bbox: self.file_bbox,
-            bodies: out.bodies,
-            metadata,
-            component,
-            // (a part inside an assembly: the assembly's writer gives its component the look)
-            appearance: prefix.is_empty().then(|| self.appearance()),
-        })
+        let part = |out: convert::Output| {
+            let mut losses = out.losses;
+            losses.extend(said.iter().cloned());
+            model::Part {
+                release: file.release.clone(),
+                layout: file.layout.status.clone(),
+                health: nodes.health(),
+                counts: out.counts,
+                parameters: out.parameters,
+                text_parameters: out.text_parameters,
+                steps: out.steps,
+                features: out.features,
+                losses,
+                file_bbox: self.file_bbox,
+                bodies: out.bodies,
+                metadata: metadata.clone(),
+                component: component.clone(),
+                // (a part inside an assembly: the assembly's writer gives its component the look)
+                appearance: prefix.is_empty().then(|| self.appearance()),
+                living_sheet: None,
+            }
+        };
+        let out = converted(false);
+        let plate = out.sheet_plate;
+        let mut given = part(out);
+        // A part with a sheet-metal Plate is converted once more with the Plate as a living
+        // base, when it can be one (MAPPING.md "Sheet metal"): the part as the file has it
+        // (the Plate a lost feature) stays the conversion, and the check gives the other only
+        // when it measures equal to the file's solid.
+        if plate {
+            let out = converted(true);
+            if let Some(base) = out.living_base.clone() {
+                given.living_sheet = Some(Box::new(model::LivingSheet {
+                    base,
+                    part: part(out),
+                }));
+            }
+        }
+        Ok(given)
     }
 
     /// The stored solid as STEP (product name `name`), or why there is no reference.

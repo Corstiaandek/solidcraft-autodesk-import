@@ -450,6 +450,67 @@ struct Edge {
     to: usize,
 }
 
+/// One point inside every region of a sketch that all of whose curves close into loops, with
+/// the regions filled and the loops inside them holes (even and odd depth), and the number of
+/// slivers left out. For a sheet-metal Plate or Face whose profile the file keeps no loops
+/// of. An error where the curves do not close into loops one by one (a curve that is open, a
+/// point where three meet, a spline).
+pub fn closed_picks(curves: &[Shape]) -> Result<(Vec<V2>, usize), String> {
+    let mut loose: Vec<Piece> = Vec::new();
+    let mut loops: Vec<Vec<Piece>> = Vec::new();
+    for shape in curves {
+        match shape {
+            Shape::Free(_) => return Err("a spline is in the sketch".into()),
+            Shape::Circle(..) => loops.push(vec![Piece::of(shape)]),
+            _ => {
+                let piece = Piece::of(shape);
+                if piece.length() > 1e-6 {
+                    loose.push(piece);
+                }
+            }
+        }
+    }
+    let tol = 1e-4;
+    while let Some(first) = loose.pop() {
+        let start = first.at(0.0);
+        let mut at = first.at(1.0);
+        let mut chain = vec![first];
+        while dist(at, start) > tol {
+            let next: Vec<usize> = (0..loose.len())
+                .filter(|&i| dist(loose[i].at(0.0), at) <= tol || dist(loose[i].at(1.0), at) <= tol)
+                .collect();
+            let [i] = next.as_slice() else {
+                return Err("its curves do not close into loops one by one".into());
+            };
+            let piece = loose.swap_remove(*i);
+            let piece = if dist(piece.at(0.0), at) <= tol {
+                piece
+            } else {
+                piece.reversed()
+            };
+            at = piece.at(1.0);
+            chain.push(piece);
+        }
+        loops.push(chain);
+    }
+    if loops.is_empty() {
+        return Err("its sketch has no closed loop".into());
+    }
+    let marked: Vec<Loop> = (0..loops.len())
+        .map(|i| {
+            let p = loops[i][0].at(0.5);
+            let depth = (0..loops.len())
+                .filter(|&j| j != i && inside(&loops[j], p))
+                .count();
+            Loop {
+                pieces: loops[i].clone(),
+                outer: depth % 2 == 0,
+            }
+        })
+        .collect();
+    picks_and_slivers(curves, &marked)
+}
+
 /// One point inside every region of the sketch that lies in the profile. `curves` are all the
 /// curves that bound regions (the profile's own among them), `loops` the profile.
 pub fn picks(curves: &[Shape], loops: &[Loop]) -> Result<Vec<V2>, String> {
@@ -767,6 +828,30 @@ mod tests {
             pieces: shapes.iter().map(Piece::of).collect(),
             outer,
         }
+    }
+
+    #[test]
+    fn closed_picks_fill_the_loops_of_a_sketch_that_has_none() {
+        // a square with a round hole: one region, the point outside the hole
+        let mut curves = square(0.0, 0.0, 10.0, 10.0);
+        curves.push(Shape::Circle([5.0, 5.0], 2.0));
+        let (got, slivers) = closed_picks(&curves).unwrap();
+        assert_eq!((got.len(), slivers), (1, 0));
+        assert!(hypot(got[0][0] - 5.0, got[0][1] - 5.0) > 2.0);
+        // two squares apart: a region each
+        let mut two = square(0.0, 0.0, 4.0, 4.0);
+        two.extend(square(10.0, 0.0, 14.0, 4.0));
+        assert_eq!(closed_picks(&two).unwrap().0.len(), 2);
+        // an open chain, a point where three curves meet and a spline are no loops
+        let open = vec![
+            Shape::Segment([0.0, 0.0], [10.0, 0.0]),
+            Shape::Segment([10.0, 0.0], [10.0, 10.0]),
+        ];
+        assert!(closed_picks(&open).is_err());
+        let mut tee = square(0.0, 0.0, 10.0, 10.0);
+        tee.push(Shape::Segment([0.0, 0.0], [5.0, 5.0]));
+        assert!(closed_picks(&tee).is_err());
+        assert!(closed_picks(&[]).is_err());
     }
 
     #[test]

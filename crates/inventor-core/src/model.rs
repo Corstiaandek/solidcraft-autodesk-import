@@ -35,6 +35,10 @@ pub struct Part {
     pub component: serde_json::Map<String, serde_json::Value>,
     /// The part's Inventor appearance (`appearance`); none when it was not asked for.
     pub appearance: Option<crate::appearance::Found>,
+    /// The part converted again with its first sheet-metal Plate carried over as a living
+    /// base, when the file's solid and sketch allow one. This part has that Plate as a lost
+    /// feature; the check gives the other only when it measures equal to the file's solid.
+    pub living_sheet: Option<Box<LivingSheet>>,
 }
 
 /// The bodies of one step in a part of several bodies (MAPPING.md "Several bodies").
@@ -69,8 +73,9 @@ pub struct Counts {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FeatureNote {
     pub name: String,
-    /// `extrude`, `revolve`, `fillet`, `chamfer`, `mirror`, `hole`, `pattern`, `import`, `shell`, `sweep`, `loft`, `other`, or `suppressed`
-    /// for a feature the file has switched off (left out; the body is the same without it).
+    /// `extrude`, `revolve`, `fillet`, `chamfer`, `mirror`, `hole`, `pattern`, `import`, `shell`,
+    /// `sweep`, `loft`, `sheet`, `other`, or `suppressed` for a feature the file has switched off
+    /// (left out; the body is the same without it).
     pub kind: &'static str,
     /// Why it is not carried over; `None` when it is.
     pub lost: Option<String>,
@@ -118,6 +123,8 @@ impl Loss {
             "fillet-way" => "Fillet asked of SolidCraft another way",
             "feature-kind" => "Feature kind not carried over",
             "body-import" => "Body brought in whole, without its source",
+            "sheet-base" => "Sheet metal built as a living base from its sketch",
+            "sheet-k-factor" => "Sheet metal unfold factor not read from the file",
             "profile-sliver" => "Thin region left out of a profile",
             "pattern-count" => "Pattern count no longer follows its parameter",
             "feature-aside" => "Entry without effect on the body not carried over",
@@ -274,6 +281,40 @@ pub enum Step {
     Loft(Loft),
     Split(Split),
     Remove(Remove),
+    /// Sheet metal rule (thickness, bend radius) for the sheet steps after it.
+    SheetRule(SheetRule),
+    /// A living flat sheet base built from its sketch.
+    SheetBase(SheetBase),
+}
+
+/// A sheet metal rule written before the sheet steps that use it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SheetRule {
+    pub name: String,
+    /// Thickness with unit, e.g. `2 mm`.
+    pub thickness: String,
+    /// Inside bend radius with unit, e.g. `2 mm`.
+    pub bend_radius: String,
+}
+
+/// A part converted with its first sheet-metal Plate carried over as a living flat base.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LivingSheet {
+    /// The Plate (its name in [`Part::features`]).
+    pub base: String,
+    /// The whole part converted that way, features after the base included.
+    pub part: Part,
+}
+
+/// `sheet.flange` of the base type: a flat sheet from the regions of its sketch.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SheetBase {
+    pub name: String,
+    pub sketch: Option<String>,
+    /// A point in each region of the sketch the base is made of.
+    pub profiles: Vec<V2>,
+    /// The thickness goes to the other side of the sketch plane.
+    pub flip: bool,
 }
 
 /// A finished body that a feature brings into the part (an imported file, a body derived
@@ -763,6 +804,8 @@ impl Step {
             Step::Loft(s) => &s.name,
             Step::Split(s) => &s.name,
             Step::Remove(s) => &s.name,
+            Step::SheetRule(s) => &s.name,
+            Step::SheetBase(s) => &s.name,
         }
     }
 
@@ -782,12 +825,14 @@ impl Step {
             Step::Mirror(s) => s.features.iter().map(String::as_str).collect(),
             Step::Pattern(s) => s.features.iter().map(String::as_str).collect(),
             Step::Remove(s) => vec![&s.split],
+            Step::SheetBase(s) => s.sketch.iter().map(String::as_str).collect(),
             Step::Sketch(_)
             | Step::Fillet(_)
             | Step::Chamfer(_)
             | Step::Import(_)
             | Step::Shell(_)
-            | Step::Split(_) => Vec::new(),
+            | Step::Split(_)
+            | Step::SheetRule(_) => Vec::new(),
         }
     }
 }
@@ -1108,6 +1153,7 @@ pub(crate) mod tests {
             metadata: Default::default(),
             component: Default::default(),
             appearance: None,
+            living_sheet: None,
         }
     }
 

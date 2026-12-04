@@ -15,6 +15,10 @@ use autodesk_core::design;
 const CONNECT_TOLERANCE: f64 = 1e-6;
 /// Half the length (mm) SolidCraft gives an origin axis projected into a sketch.
 const AXIS_HALF: f64 = 100.0;
+/// The unfold factor of a sheet rule: the one SolidCraft 0.54.1 gives a rule made with
+/// `sheet.manage_rules` without one. The design document requires the field (a rule without
+/// it does not open: "missing field `k_factor`"); the file's own factor is not read.
+const SHEET_K_FACTOR: &str = "0.44";
 
 /// A document and what could not be said in it.
 pub struct Document {
@@ -640,11 +644,27 @@ pub fn write_from(part: &Part, name: &str, base: u64) -> Document {
         params.push(json!({ "name": p.name, "expr": p.expression, "unit": unit }));
     }
 
+    // Sheet rules live under the design's `sheet`, not as timeline features.
+    let mut sheet_rules: Vec<Value> = Vec::new();
+    let mut sheet_active: Option<String> = None;
+    for step in &part.steps {
+        if let Step::SheetRule(r) = step {
+            sheet_rules.push(json!({
+                "name": r.name,
+                "thickness": r.thickness,
+                "k_factor": SHEET_K_FACTOR,
+                "bend_radius": r.bend_radius,
+            }));
+            sheet_active = Some(r.name.clone());
+        }
+    }
+
     let mut features = Vec::new();
     let mut ids: HashMap<&str, u64> = HashMap::new();
     for (i, step) in part.steps.iter().enumerate() {
         let id = base + i as u64 + 1;
         let (name, mut feature) = match step {
+            Step::SheetRule(_) => continue,
             Step::Sketch(s) => {
                 let (plane, tables) = sketch(s, &ids, &mut losses);
                 (
@@ -793,6 +813,28 @@ pub fn write_from(part: &Part, name: &str, base: u64) -> Document {
                 &r.name,
                 object(json!({ "type": "remove", "bodies": r.bodies })),
             ),
+            Step::SheetBase(f) => {
+                let mut feature = object(json!({ "type": "sheet_base" }));
+                if let Some(sketch) = &f.sketch {
+                    feature.insert(
+                        "sketch".into(),
+                        json!(ids.get(sketch.as_str()).copied().unwrap_or(0)),
+                    );
+                }
+                if !f.profiles.is_empty() {
+                    feature.insert(
+                        "profiles".into(),
+                        json!({ "type": "points", "points": f.profiles }),
+                    );
+                }
+                if f.flip {
+                    feature.insert("flip".into(), json!(true));
+                }
+                if let Some(rule) = sheet_active.as_ref() {
+                    feature.insert("rule".into(), json!(rule));
+                }
+                (&f.name, feature)
+            }
             Step::Shell(s) => {
                 let mut feature =
                     object(json!({ "type": "shell", "faces": s.faces, "thickness": s.thickness }));
@@ -944,6 +986,13 @@ pub fn write_from(part: &Part, name: &str, base: u64) -> Document {
             .iter()
             .map(|t| json!({ "name": t.name, "text": t.text }))
             .collect();
+    }
+    if !sheet_rules.is_empty() {
+        let mut sheet = object(json!({ "rules": sheet_rules }));
+        if let Some(active) = sheet_active {
+            sheet.insert("active".into(), json!(active));
+        }
+        json["sheet"] = Value::Object(sheet);
     }
     // the file properties (MAPPING.md "File properties"), as `document.metadata.set` leaves them
     if !part.metadata.is_empty() {
@@ -1686,6 +1735,49 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(imports.len(), 1);
         assert_eq!(imports[0]["step"], json!("ISO-10303-21;whole"));
+    }
+
+    #[test]
+    fn a_sheet_rule_and_a_living_base_are_written() {
+        use crate::model::{SheetBase, SheetRule};
+        let mut part = crate::model::tests::sample();
+        part.steps.push(Step::SheetRule(SheetRule {
+            name: "Sheet rule".into(),
+            thickness: "2 mm".into(),
+            bend_radius: "3 mm".into(),
+        }));
+        part.steps.push(Step::SheetBase(SheetBase {
+            name: "Base1".into(),
+            sketch: Some("Sketch1".into()),
+            profiles: vec![[1.0, 2.0]],
+            flip: true,
+        }));
+        let d = write(&part, "plate").json;
+        let features = d["features"].as_array().unwrap();
+        let types: Vec<_> = features.iter().filter_map(|f| f["type"].as_str()).collect();
+        // the rule is the design's, not a timeline feature
+        assert!(!types.iter().any(|t| t.contains("rule")), "{types:?}");
+        let base = features.iter().find(|f| f["type"] == "sheet_base").unwrap();
+        assert_eq!(base["flip"], json!(true));
+        assert_eq!(base["rule"], "Sheet rule");
+        assert_eq!(base["profiles"]["points"], json!([[1.0, 2.0]]));
+        assert_eq!(d["sheet"]["active"], "Sheet rule");
+        assert_eq!(d["sheet"]["rules"][0]["thickness"], "2 mm");
+        // the unfold factor is SolidCraft's default (the design document needs one)
+        assert_eq!(d["sheet"]["rules"][0]["k_factor"], super::SHEET_K_FACTOR);
+        // a side that is not asked for is not written
+        if let Some(Step::SheetBase(b)) = part.steps.last_mut() {
+            b.flip = false;
+        }
+        let d = write(&part, "plate").json;
+        let base = d["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["type"] == "sheet_base")
+            .unwrap()
+            .clone();
+        assert!(base.get("flip").is_none());
     }
 
     #[test]

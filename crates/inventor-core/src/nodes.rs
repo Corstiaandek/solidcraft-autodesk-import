@@ -66,6 +66,15 @@ pub const CLASS_TAGGING: &str = "e899dbdf";
 /// Features that bring in a finished body: from an imported file, from another part.
 pub const CLASS_BASE: &str = "2d11a90c";
 pub const CLASS_DERIVED_BODY: &str = "eecb298e";
+/// Sheet metal (FORMAT.md "History"): Face (parent of Plate), Plate, Flange, Contour Flange.
+pub const CLASS_SHEET_FACE: &str = "c4c14b90";
+pub const CLASS_SHEET_PLATE: &str = "c65f5855";
+pub const CLASS_SHEET_FLANGE: &str = "c3dddc08";
+pub const CLASS_SHEET_CONTOUR_FLANGE: &str = "a03874b0";
+/// Flat-pattern Definition1 under a second root: not part of the folded history.
+pub const CLASS_FLAT_PATTERN: &str = "aaf21093";
+/// A-Side Definition: does not change the solid.
+pub const CLASS_A_SIDE_DEFINITION: &str = "cadc79f0";
 /// The history entry of an imported file and the holder of its base feature below it.
 pub const IMPORTED_FILE: &str = "fbc6c635";
 pub const BASE_HOLDER: &str = "c2ef1cc7";

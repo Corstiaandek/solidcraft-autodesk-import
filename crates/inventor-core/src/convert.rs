@@ -110,6 +110,13 @@ const RESERVED_NAMES: &[&str] = &[
     "cm", "deg", "ft", "in", "inch", "km", "m", "mil", "mm", "nm", "rad", "um", "yd", // units
 ];
 
+/// The sizes of the sheet rule the file's sheet-metal style gives, as expressions.
+#[derive(Default)]
+struct SheetSizes {
+    thickness: Option<String>,
+    bend_radius: Option<String>,
+}
+
 /// What is known about one sketch while and after it is converted.
 #[derive(Default)]
 struct SketchState {
@@ -176,6 +183,8 @@ enum Kind {
     Loft,
     /// trims a solid at a plane or divides it in two there
     Split,
+    /// sheet metal: Face, Plate, Flange, Contour Flange
+    Sheet,
 }
 
 /// A feature that made it into the model.
@@ -299,6 +308,11 @@ pub(crate) struct Output {
     pub counts: Counts,
     /// See `Part::bodies`.
     pub bodies: std::collections::BTreeMap<String, crate::model::StepBodies>,
+    /// Whether the part has a sheet-metal Plate: a conversion with a living sheet base may
+    /// differ from this one ([`Converter::with_living_sheet`]).
+    pub sheet_plate: bool,
+    /// The Plate this conversion carried over as a living sheet base (its name).
+    pub living_base: Option<String>,
 }
 
 pub(crate) struct Converter<'a> {
@@ -326,6 +340,14 @@ pub(crate) struct Converter<'a> {
     /// kept with the stored solid proves it): it is not carried over.
     inert: &'a HashSet<u32>,
     labels: HashMap<u32, String>,
+    /// The feature that was carried over as the part's first sheet base (Face, Plate or
+    /// Contour Flange): a second one would be a second sheet body.
+    sheet_base: Option<u32>,
+    /// Whether the first sheet-metal Plate is carried over as a living flat base from its
+    /// sketch, and the sheet-metal entries are read as such. Off, a sheet feature is a lost
+    /// feature of a kind not carried over, as for any feature of a kind this crate does not
+    /// read.
+    living_sheet: bool,
     /// owner -> (class of its label, the entries below it in the browser)
     tree: HashMap<u32, (String, Vec<u32>)>,
     /// (is an edge id, index) -> node number
@@ -570,6 +592,14 @@ impl<'a> Converter<'a> {
         self
     }
 
+    /// Carries the first sheet-metal Plate over as a living flat base (MAPPING.md "Sheet
+    /// metal"). The part is then not the history the file has: the check gives it only when
+    /// it measures equal to the file's solid ([`crate::model::Part::living_sheet`]).
+    pub(crate) fn with_living_sheet(mut self, on: bool) -> Self {
+        self.living_sheet = on;
+        self
+    }
+
     pub(crate) fn new(
         m: &'a Model<'a>,
         solid: Option<&'a Solid>,
@@ -593,6 +623,8 @@ impl<'a> Converter<'a> {
                 losses: Vec::new(),
                 counts: Counts::default(),
                 bodies: Default::default(),
+                sheet_plate: false,
+                living_base: None,
             },
             sketches_3d: Vec::new(),
             several_bodies: false,
@@ -604,6 +636,8 @@ impl<'a> Converter<'a> {
             split_bodies: HashSet::new(),
             inert,
             labels: HashMap::new(),
+            sheet_base: None,
+            living_sheet: false,
             tree: HashMap::new(),
             by_index: HashMap::new(),
             face_ids: HashMap::new(),
@@ -4323,6 +4357,10 @@ impl<'a> Converter<'a> {
                             )
                         } else if class == n::CLASS_TAGGING {
                             Entry::Aside(e, "it marks the faces of a derived body and makes none")
+                        } else if self.living_sheet && class == n::CLASS_FLAT_PATTERN {
+                            Entry::Aside(e, "it is the flat pattern, not part of the folded body")
+                        } else if self.living_sheet && class == n::CLASS_A_SIDE_DEFINITION {
+                            Entry::Aside(e, "it marks the A-side of the sheet and makes no geometry")
                         } else {
                             Entry::Feature(e)
                         }
@@ -4607,6 +4645,19 @@ impl<'a> Converter<'a> {
         {
             return Some(Kind::Body);
         }
+        if self.living_sheet
+            && matches!(
+                class,
+                Some(
+                    n::CLASS_SHEET_FACE
+                        | n::CLASS_SHEET_PLATE
+                        | n::CLASS_SHEET_FLANGE
+                        | n::CLASS_SHEET_CONTOUR_FLANGE
+                )
+            )
+        {
+            return Some(Kind::Sheet);
+        }
         if at(0) == Some(n::LOFT_SECTIONS) && at(1) == Some(n::OPERATION) {
             Some(Kind::Loft)
         } else if at(0) == Some(n::PATCH)
@@ -4660,6 +4711,10 @@ impl<'a> Converter<'a> {
 
     fn features(&mut self) {
         let m = self.m;
+        self.out.sheet_plate = self
+            .tree
+            .values()
+            .any(|(class, _)| class == n::CLASS_SHEET_PLATE);
         for &number in m.failed.keys() {
             if matches!(m.type_of(number), Some(n::FEATURE | n::MIRROR)) {
                 self.out.counts.unsupported += 1;
@@ -4803,6 +4858,7 @@ impl<'a> Converter<'a> {
                 Kind::Sweep => "sweep",
                 Kind::Loft => "loft",
                 Kind::Split => "split",
+                Kind::Sheet => "sheet",
             };
             self.out.features.push(FeatureNote {
                 name: name.clone(),
@@ -4854,6 +4910,7 @@ impl<'a> Converter<'a> {
                     self.out.counts.split += 1;
                     self.split(f.number, properties, &name)
                 }
+                (Kind::Sheet, Body::Feature { .. }) => self.sheet(f.number, &name),
                 (_, Body::Mirror { features, plane }) => {
                     self.out.counts.mirror += 1;
                     self.mirror(f.number, features, *plane, &name)
@@ -4890,6 +4947,8 @@ impl<'a> Converter<'a> {
                         Step::Loft(x) => Some(x.name.clone()),
                         Step::Split(x) => Some(x.name.clone()),
                         Step::Remove(x) => Some(x.name.clone()),
+                        Step::SheetRule(x) => Some(x.name.clone()),
+                        Step::SheetBase(x) => Some(x.name.clone()),
                     })
                     .collect();
                 self.made.insert(f.number, names);
@@ -5409,6 +5468,213 @@ impl<'a> Converter<'a> {
         built.more.push(remove);
         self.built.push((number, built));
         Ok(())
+    }
+
+    /// The sheet rule's sizes from the sheet-metal style's own parameters in the file, by those
+    /// names only (`Thickness`, `BendRadius`, or `sheet_thickness`, `bend_radius`; any case): a
+    /// sketch dimension that happens to be called `radius` is not a bend radius. The unfold
+    /// factor is not read: SolidCraft's default stands (`document::SHEET_K_FACTOR`).
+    fn sheet_rule_sizes(&self) -> SheetSizes {
+        let mut sizes = SheetSizes::default();
+        for p in &self.out.parameters {
+            let name = p
+                .name
+                .strip_prefix(self.param_prefix)
+                .unwrap_or(&p.name)
+                .to_ascii_lowercase();
+            let slot = match name.as_str() {
+                "thickness" | "sheet_thickness" => &mut sizes.thickness,
+                "bendradius" | "bend_radius" => &mut sizes.bend_radius,
+                _ => continue,
+            };
+            if slot.is_none() {
+                *slot = Some(p.expression.clone());
+            }
+        }
+        sizes
+    }
+
+    /// The number and the entries beside it in the browser under the same owner: what one
+    /// sheet-metal base is made of (a Face with its Plate, a Contour Flange with its Plate).
+    fn sheet_group(&self, number: u32) -> Vec<u32> {
+        let mut group = vec![number];
+        for (owner, (_, kids)) in &self.tree {
+            // the part's root holds every top-level entry: it makes no group of them
+            if self.m.type_of(*owner) == Some(n::ROOT) {
+                continue;
+            }
+            if kids.contains(&number) {
+                group.push(*owner);
+                group.extend(kids.iter().copied());
+            }
+        }
+        group
+    }
+
+    /// The sheet-metal entry `number` in a conversion with a living sheet base (MAPPING.md
+    /// "Sheet metal"). Only the first Plate that stands alone and makes a flat sheet on its
+    /// sketch plane is carried over, as a living base from its sketch with the sheet rule of
+    /// the file's style (the thickness and the bend radius); every other sheet-metal feature is
+    /// a lost feature, named, with why. A Plate is not taken as in the body without the file's
+    /// solid to show it.
+    fn sheet(&mut self, number: u32, name: &str) -> R<()> {
+        let index = self.m.get(number).and_then(|r| r.index);
+        let class = self
+            .tree
+            .get(&number)
+            .map(|(c, _)| c.clone())
+            .unwrap_or_default();
+        if class != n::CLASS_SHEET_PLATE {
+            return Err("it is a sheet-metal feature that is not a Plate (a Face, a Flange, a Contour Flange): it is not carried over".into());
+        }
+        // a Plate that is an entry of a Face or a flange is no base of its own
+        let belongs = self.sheet_group(number).into_iter().any(|g| {
+            matches!(
+                self.tree.get(&g).map(|(c, _)| c.as_str()),
+                Some(n::CLASS_SHEET_FACE | n::CLASS_SHEET_FLANGE | n::CLASS_SHEET_CONTOUR_FLANGE)
+            )
+        });
+        if belongs {
+            return Err("it is an entry of a Face or a flange: only a Plate that stands alone is carried over".into());
+        }
+        if self.sheet_base.is_some() {
+            return Err(
+                "it is a second sheet-metal base: only the first is carried over".into(),
+            );
+        }
+        if self.body.is_some() {
+            return Err(
+                "it is a sheet-metal base on a body that features before it made: it is not carried over".into(),
+            );
+        }
+        let sizes = self.sheet_rule_sizes();
+        if sizes.thickness.is_none() || sizes.bend_radius.is_none() {
+            return Err("the thickness or the bend radius of its sheet-metal style is not read from the file: it is not carried over as sheet metal".into());
+        }
+        let Some(around) = index.and_then(|index| (self.around)(index).ok()) else {
+            return Err("the solid the file has after it could not be read: it is not carried over as sheet metal".into());
+        };
+        if !around.left_out.is_empty() || around.after.len() != 1 {
+            return Err("the solid the file has after it is not one body that can be read: it is not carried over as sheet metal".into());
+        }
+        let Some(steps) = self.living_base(number, name, &around.after[0], &sizes) else {
+            return Err("it is not a flat sheet on its sketch plane that the sketch makes: it is not carried over as sheet metal".into());
+        };
+        // (the sketch this made for itself stands in the steps before)
+        self.out.steps.extend(steps);
+        self.lose(
+            "degraded",
+            name,
+            format!(
+                "{name} is carried over as a living sheet base built from its sketch (sheet.flange), \
+                 given because the history with it was measured equal to the file's solid; the \
+                 bends, corners and flanges the file has after it are not carried over by it"
+            ),
+            "sheet-base",
+        );
+        self.lose(
+            "degraded",
+            name,
+            format!(
+                "the unfold factor of the sheet rule of {name} is not read from the file; \
+                 SolidCraft's default (0.44) stands"
+            ),
+            "sheet-k-factor",
+        );
+        for p in around.after[0].reach() {
+            self.grow(p);
+        }
+        // the features after it are converted on the body the file has after it, which the
+        // living base has too (the check settles it)
+        self.unfaithful = false;
+        self.built.push((number, Built::new(name, Kind::Sheet)));
+        self.sheet_base = Some(number);
+        self.out.living_base = Some(name.to_string());
+        Ok(())
+    }
+
+    /// The steps that carry the first sheet body over as a living flat base from its sketch,
+    /// with the sheet rule of the file: the closed profile of the sketch, thickness to the
+    /// side where the stored solid lies across the sketch plane (a solid that is not as thick
+    /// as the sheet, or off the plane, is not flat and gets none). `None` when the sketch,
+    /// the sizes or the solid do not say enough.
+    fn living_base(
+        &mut self,
+        number: u32,
+        name: &str,
+        solid: &Solid,
+        sizes: &SheetSizes,
+    ) -> Option<Vec<Step>> {
+        let (Some(t), Some(r)) = (&sizes.thickness, &sizes.bend_radius) else {
+            return None;
+        };
+        let thickness = mm_value(t)?;
+        let (sketch, slot) = self.sheet_sketch(number)?;
+        let st = &self.sketches[slot];
+        // where the stored solid lies across the sketch plane (the plane as SolidCraft has it)
+        let frame = st.out.unwrap_or_else(|| st.frame());
+        let normal = if st.out.is_none() && st.flip {
+            mul(frame.normal, -1.0)
+        } else {
+            frame.normal
+        };
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in solid.reach() {
+            let h = dot(sub(p, frame.origin), normal);
+            lo = lo.min(h);
+            hi = hi.max(h);
+        }
+        if !lo.is_finite() || !hi.is_finite() {
+            return None;
+        }
+        let flip = sheet_side(lo, hi, thickness)?;
+        // the regions of the sketch the base is made of, by a point in each; the sketch
+        // must close into loops one by one (an open chain or a spline is no flat base)
+        let curves: Vec<Shape> = st.shapes.iter().map(|(_, shape)| shape.clone()).collect();
+        let Ok((picks, 0)) = regions::closed_picks(&curves) else {
+            return None;
+        };
+        let profiles: Vec<V2> = picks
+            .into_iter()
+            .map(|p| st.at(p[0] / 10.0, p[1] / 10.0))
+            .collect();
+        Some(vec![
+            Step::SheetRule(SheetRule {
+                name: format!("Sheet {t} R{r}"),
+                thickness: t.clone(),
+                bend_radius: r.clone(),
+            }),
+            Step::SheetBase(SheetBase {
+                name: name.to_string(),
+                sketch: Some(sketch),
+                profiles,
+                flip,
+            }),
+        ])
+    }
+
+    /// The first sketch under a sheet feature or beside it under the same owner (a Contour
+    /// Flange keeps its sketch next to its Plate), emitted: its name and slot.
+    fn sheet_sketch(&mut self, number: u32) -> Option<(String, usize)> {
+        let mut kids = self.tree.get(&number).map(|(_, kids)| kids.clone())?;
+        for (owner, (_, beside)) in &self.tree {
+            if self.m.type_of(*owner) == Some(n::ROOT) {
+                continue;
+            }
+            if beside.contains(&number) {
+                kids.extend(beside.iter().copied().filter(|k| *k != number));
+            }
+        }
+        for child in kids {
+            if self.m.type_of(child) != Some(n::SKETCH) {
+                continue;
+            }
+            if self.need_sketch(child).is_ok() {
+                let slot = *self.sketch_slot.get(&child)?;
+                return Some((self.sketches[slot].name.clone(), slot));
+            }
+        }
+        None
     }
 
     /// A feature that brings in a finished body (from an imported file, or derived from
@@ -9044,6 +9310,32 @@ impl<'a> Converter<'a> {
     }
 }
 
+/// A value like `1.5 mm` in mm.
+fn mm_value(text: &str) -> Option<f64> {
+    text.trim()
+        .strip_suffix("mm")
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| *v > 0.0)
+}
+
+/// Whether a flat sheet base lies on the side of its sketch plane that `flip` is false for,
+/// from where the stored solid lies across the plane (`lo` to `hi`, mm, along the plane's
+/// normal): `Some(false)` when the thickness lies above the plane, `Some(true)` when below it.
+/// `None` when the solid is no flat sheet on the plane: a thickness that is not the sheet's,
+/// or a sheet off the plane.
+fn sheet_side(lo: f64, hi: f64, thickness: f64) -> Option<bool> {
+    let tol: f64 = 0.02;
+    if ((hi - lo) - thickness).abs() >= tol.max(thickness * 0.01) {
+        None
+    } else if lo.abs() < tol {
+        Some(false)
+    } else if hi.abs() < tol {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9117,5 +9409,208 @@ mod tests {
             ["Mirror1"]
         );
         assert!(crate::oracle::lost_that_count(&none, [&aside, &pattern]).is_empty());
+    }
+
+    #[test]
+    fn sheet_loss_codes_have_titles() {
+        for code in ["sheet-base", "sheet-k-factor"] {
+            let loss = Loss {
+                severity: "degraded",
+                subject: "Plate1".into(),
+                message: "note".into(),
+                code,
+            };
+            assert!(!loss.title().is_empty(), "{code}");
+        }
+    }
+
+    /// Runs `check` on a converter over an empty model.
+    fn with_converter(check: impl FnOnce(&mut Converter)) {
+        with_nodes(&[], check);
+    }
+
+    /// As [`with_converter`], on a model of nodes that have a type and no data.
+    fn with_nodes(types: &[&str], check: impl FnOnce(&mut Converter)) {
+        let raw: Vec<crate::container::RawNode> = types
+            .iter()
+            .enumerate()
+            .map(|(i, t)| crate::container::RawNode {
+                number: i as u32 + 1,
+                type_id: t.to_string(),
+                data: Vec::new(),
+            })
+            .collect();
+        let layout = crate::layouts::Layout::for_year(2024);
+        let model = Model::new(&raw, &layout);
+        let as_made = |_: u32| -> Result<Solid, String> { Err("none".into()) };
+        let before_shell = |_: u32| -> Result<Vec<Solid>, String> { Err("none".into()) };
+        let given_edges = |_: u32| -> Result<Vec<GivenEdge>, String> { Err("none".into()) };
+        let edges_then = |_: Option<u32>| -> Result<Vec<IdEdge>, String> { Err("none".into()) };
+        let around = |_: u32| -> Result<Around, String> { Err("none".into()) };
+        let inert = HashSet::new();
+        let mut c = Converter::new(
+            &model,
+            None,
+            &as_made,
+            &before_shell,
+            &given_edges,
+            &edges_then,
+            &around,
+            &[],
+            &[],
+            &inert,
+        );
+        check(&mut c);
+    }
+
+    fn length(name: &str, expression: &str) -> Parameter {
+        Parameter {
+            name: name.into(),
+            expression: expression.into(),
+            quantity: Quantity::Length,
+            literal: true,
+        }
+    }
+
+    #[test]
+    fn the_sheet_rule_takes_the_styles_own_parameters_only() {
+        with_converter(|c| {
+            // a sketch dimension called radius, and a thickness of something else
+            c.out.parameters.push(length("radius", "12 mm"));
+            c.out.parameters.push(length("plate_thickness", "9 mm"));
+            c.out.parameters.push(length("d4", "5 mm"));
+            let none = c.sheet_rule_sizes();
+            assert!(none.thickness.is_none() && none.bend_radius.is_none());
+            c.out.parameters.push(length("Thickness", "2 mm"));
+            c.out.parameters.push(length("BendRadius", "3 mm"));
+            let sizes = c.sheet_rule_sizes();
+            assert_eq!(sizes.thickness.as_deref(), Some("2 mm"));
+            assert_eq!(sizes.bend_radius.as_deref(), Some("3 mm"));
+        });
+    }
+
+    #[test]
+    fn a_missing_bend_radius_is_not_the_thickness() {
+        with_converter(|c| {
+            c.out.parameters.push(length("Thickness", "2 mm"));
+            let sizes = c.sheet_rule_sizes();
+            assert_eq!(sizes.thickness.as_deref(), Some("2 mm"));
+            assert!(sizes.bend_radius.is_none());
+        });
+    }
+
+    #[test]
+    fn only_the_first_sheet_base_is_carried_over_as_a_living_base() {
+        with_converter(|c| {
+            c.tree.insert(1, (n::CLASS_SHEET_PLATE.to_string(), Vec::new()));
+            c.tree.insert(2, (n::CLASS_SHEET_PLATE.to_string(), Vec::new()));
+            // Face 3 owns Plate 4, an entry of it
+            c.tree
+                .insert(3, (n::CLASS_SHEET_FACE.to_string(), vec![4]));
+            c.tree.insert(4, (n::CLASS_SHEET_PLATE.to_string(), Vec::new()));
+            let steps = c.out.steps.len();
+            // a Plate that is an entry of a Face is no base of its own
+            let why = c.sheet(4, "Plate1_2").unwrap_err();
+            assert!(why.contains("entry of a Face"), "{why}");
+            c.sheet_base = Some(1);
+            // a Plate that is not of the first base is a lost feature, nothing written
+            let why = c.sheet(2, "Plate2").unwrap_err();
+            assert!(why.contains("second sheet-metal base"), "{why}");
+            assert_eq!(c.out.steps.len(), steps);
+            assert!(c.out.losses.is_empty());
+            assert!(c.out.living_base.is_none());
+        });
+    }
+
+    #[test]
+    fn a_face_or_a_flange_is_a_lost_feature_never_taken_as_in_the_body() {
+        with_converter(|c| {
+            c.tree
+                .insert(1, (n::CLASS_SHEET_FACE.to_string(), Vec::new()));
+            c.tree
+                .insert(2, (n::CLASS_SHEET_FLANGE.to_string(), Vec::new()));
+            c.tree
+                .insert(3, (n::CLASS_SHEET_CONTOUR_FLANGE.to_string(), Vec::new()));
+            c.grow([0.0, 0.0, 0.0]);
+            c.grow([1.0, 1.0, 1.0]);
+            let steps = c.out.steps.len();
+            c.unfaithful = false;
+            for (number, name) in [(1, "Face1"), (2, "Flange1"), (3, "Contour Flange1")] {
+                let why = c.sheet(number, name).unwrap_err();
+                assert!(why.contains("not a Plate"), "{why}");
+            }
+            assert_eq!(c.out.steps.len(), steps);
+            assert!(c.out.losses.is_empty());
+        });
+    }
+
+    /// Without a living base asked for, a sheet-metal feature is a feature of a kind that is
+    /// not carried over, as before this crate read sheet metal at all.
+    #[test]
+    fn a_sheet_feature_is_a_lost_feature_unless_a_living_base_is_asked_for() {
+        with_converter(|c| {
+            c.tree.insert(1, (n::CLASS_SHEET_PLATE.to_string(), Vec::new()));
+            let record = Record {
+                number: 1,
+                type_id: String::new(),
+                index: None,
+                body: Body::Feature {
+                    properties: Vec::new(),
+                },
+            };
+            assert!(c.kind_of(&record).is_none());
+            c.living_sheet = true;
+            assert!(matches!(c.kind_of(&record), Some(Kind::Sheet)));
+        });
+    }
+
+    #[test]
+    fn a_base_on_an_earlier_body_or_without_the_files_solid_is_a_lost_feature() {
+        with_converter(|c| {
+            c.tree
+                .insert(1, (n::CLASS_SHEET_PLATE.to_string(), Vec::new()));
+            // no sizes of the style: not carried over
+            let why = c.sheet(1, "Plate1").unwrap_err();
+            assert!(why.contains("bend radius"), "{why}");
+            c.out.parameters.push(length("Thickness", "2 mm"));
+            c.out.parameters.push(length("BendRadius", "3 mm"));
+            // no solid of the file after it
+            let why = c.sheet(1, "Plate1").unwrap_err();
+            assert!(why.contains("could not be read"), "{why}");
+            // an earlier feature made a body
+            c.grow([0.0, 0.0, 0.0]);
+            c.grow([1.0, 1.0, 1.0]);
+            let why = c.sheet(1, "Plate1").unwrap_err();
+            assert!(why.contains("features before it"), "{why}");
+            assert!(c.out.steps.is_empty());
+            assert!(c.sheet_base.is_none() && c.out.living_base.is_none());
+        });
+    }
+
+    #[test]
+    fn the_part_root_is_no_owner_of_a_sheet_group() {
+        // node 1 is the root and holds every top-level entry: the base (2) and a later Plate (3)
+        with_nodes(&[n::ROOT, n::FEATURE, n::FEATURE], |c| {
+            c.tree.insert(1, (String::new(), vec![2, 3]));
+            c.tree
+                .insert(2, (n::CLASS_SHEET_PLATE.to_string(), Vec::new()));
+            c.tree
+                .insert(3, (n::CLASS_SHEET_PLATE.to_string(), Vec::new()));
+            assert_eq!(c.sheet_group(3), vec![3]);
+            c.sheet_base = Some(2);
+            // a base of its own, not "an entry of the base already carried over"
+            let why = c.sheet(3, "Plate2").unwrap_err();
+            assert!(why.contains("second sheet-metal base"), "{why}");
+        });
+    }
+
+    #[test]
+    fn the_side_of_a_sheet_base_is_where_the_solid_lies_across_its_plane() {
+        // the thickness above the plane, below it
+        assert_eq!(sheet_side(0.0, 2.0, 2.0), Some(false));
+        assert_eq!(sheet_side(-2.0, 0.0, 2.0), Some(true));
+        // a solid that is not the sheet (thicker, folded), or a sheet off the plane
+        assert_eq!(sheet_side(0.0, 9.0, 2.0), None);
+        assert_eq!(sheet_side(1.0, 3.0, 2.0), None);
     }
 }

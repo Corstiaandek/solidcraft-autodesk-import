@@ -324,6 +324,10 @@ fn inputs(part: &Part, step: &Step) -> Value {
             json!({ "body": s.body, "origin": s.origin, "normal": s.normal, "piece": s.piece })
         }
         Step::Remove(r) => json!({ "bodies": r.bodies }),
+        Step::SheetRule(r) => {
+            json!({ "thickness": r.thickness, "bend_radius": r.bend_radius })
+        }
+        Step::SheetBase(f) => json!({ "sketch": f.sketch, "regions": f.profiles.len(), "flip": f.flip }),
     }
 }
 

@@ -762,11 +762,114 @@ fn helped(
     (written, reply)
 }
 
+/// Whether `got`, the check of a part with its sheet base carried over as a living base, shows
+/// that base to be given: the history with it measures equal to the stored solid (exactly or
+/// within the tolerance: a design that only comes closer still differs), and is no worse than
+/// `base`, the history without it, in the features that stand in the way of the history and
+/// the features SolidCraft refused.
+fn living_confirmed(got: &Checked, base: &Checked) -> bool {
+    let (
+        Compared::Solid { verdict: v, .. },
+        Compared::Solid { verdict: w, .. },
+    ) = (&got.compared, &base.compared)
+    else {
+        return false;
+    };
+    let rank = |v: &Verdict| match v {
+        Verdict::Exact => 0,
+        Verdict::WithinTolerance => 1,
+        Verdict::Differs => 2,
+    };
+    rank(v) < 2
+        && rank(v) <= rank(w)
+        && got.lost_that_count().len() <= base.lost_that_count().len()
+        && got.left_out.len() <= base.left_out.len()
+        && got.failed.is_empty()
+        && got.unmeasured.is_empty()
+}
+
+/// What of `budget` is left after `spent`.
+fn budget_left(budget: Budget, spent: Spent) -> Budget {
+    Budget {
+        ms: (budget.ms - spent.ms).max(0.0),
+        fuel: (budget.fuel - spent.fuel).max(0.0),
+        rounds: budget.rounds.saturating_sub(spent.rounds),
+    }
+}
+
+/// As [`check_one`], and a part that has a living sheet base ([`Part::living_sheet`]: the part
+/// converted again with its Plate carried over as a base built from its sketch) is checked in
+/// that conversion too, after the design as it is written (with the helps). That conversion
+/// replaces the first only when its history measures equal to the stored solid
+/// ([`living_confirmed`]). Without a check against the stored solid (no reference, skipped,
+/// failed) or without the room to open one more design, the part stands as the converter wrote
+/// it: the Plate is a lost feature.
+///
+/// One check has one budget. The living design is opened with the stored solid measured again,
+/// and what it costs is booked as a round, in fuel and in time like any other design the check
+/// opens. It is not started when the time it is estimated to take (what the design before it
+/// took) would use up more than is left, nor when the rounds or the fuel are used up;
+/// `stopped` then says so.
+pub fn check(
+    mut part: Part,
+    document: document::Document,
+    name: &str,
+    reference: &Result<Reference, Vec<String>>,
+    host: &mut dyn Host,
+    after: &mut dyn FnMut(u32) -> Result<Reference, Vec<String>>,
+    budget: Budget,
+) -> Checked {
+    let Some(living) = part.living_sheet.take() else {
+        return check_one(part, document, name, reference, host, after, budget);
+    };
+    let solid_bytes = reference.as_ref().map_or(0, |r| r.step.len());
+    let mut best = check_one(part, document, name, reference, host, after, budget);
+    let total = best.spent;
+    // only a design compared with the stored solid can show that a living base equals it
+    if !matches!(best.compared, Compared::Solid { .. }) {
+        return best;
+    }
+    let base = living.base;
+    let variant = living.part;
+    let written = document::write(&variant, name);
+    let bytes = serde_json::to_vec(&written.json).map_or(0, |b| b.len());
+    let fuel = Budget::design(bytes) + Budget::staging(solid_bytes);
+    // the next design is estimated to cost as much in SolidCraft as the check has taken so far
+    let why = if host.cancelled() {
+        Some("the import was cancelled")
+    } else if total.rounds >= budget.rounds {
+        Some("the check had opened as many designs as it may")
+    } else if total.ms + total.ms > budget.ms {
+        Some("the time the check may take in SolidCraft would be used up")
+    } else if total.fuel + fuel > budget.fuel {
+        Some("it would take more work in the plugin than the check may do")
+    } else {
+        None
+    };
+    if let Some(why) = why {
+        best.stopped
+            .get_or_insert_with(|| format!("{base} was not tried as a living sheet base: {why}"));
+        return best;
+    }
+    let left = budget_left(budget, total);
+    let got = check_one(variant, written, name, reference, host, after, left);
+    let spent = Spent {
+        ms: total.ms + got.spent.ms,
+        fuel: total.fuel + got.spent.fuel + fuel,
+        rounds: total.rounds + got.spent.rounds + 1,
+    };
+    if living_confirmed(&got, &best) {
+        best = got;
+    }
+    best.spent = spent;
+    best
+}
+
 /// Checks the history of `part` (`document`: its design document, named `name`) against the
 /// solid stored in the file (`reference`: `inventor_core::reference`), with the helps, in `host`.
 /// `after` gives the body the file had just after the step of the feature with an index
 /// (`inventor_core::body_after`).
-pub fn check(
+fn check_one(
     part: Part,
     document: document::Document,
     name: &str,
@@ -1511,5 +1614,234 @@ mod tests {
             Compared::Failed("the history could not be measured: no".into())
         );
         assert_eq!(checked.document, document().json);
+    }
+
+    /// A part whose Plate is a lost feature, with the part converted again with that Plate as a
+    /// living base from its sketch (`Part::living_sheet`).
+    fn with_a_living_base() -> Part {
+        use crate::model::{LivingSheet, SheetBase, SheetRule};
+        let mut part = sample(None, 1);
+        part.losses.push(Loss {
+            severity: "dropped",
+            subject: "Base1".into(),
+            message: "feature Base1 is not carried over".into(),
+            code: "feature-error",
+        });
+        let mut living = sample(None, 1);
+        living.steps.push(Step::SheetRule(SheetRule {
+            name: "Sheet 2 mm R2 mm".into(),
+            thickness: "2 mm".into(),
+            bend_radius: "2 mm".into(),
+        }));
+        living.steps.push(Step::SheetBase(SheetBase {
+            name: "Base1".into(),
+            sketch: Some("Sketch1".into()),
+            ..Default::default()
+        }));
+        for (code, message) in [
+            ("sheet-base", "Base1 is a living sheet base"),
+            ("sheet-k-factor", "no unfold factor"),
+        ] {
+            living.losses.push(Loss {
+                severity: "degraded",
+                subject: "Base1".into(),
+                message: message.into(),
+                code,
+            });
+        }
+        part.living_sheet = Some(Box::new(LivingSheet {
+            base: "Base1".into(),
+            part: living,
+        }));
+        part
+    }
+
+    /// The history builds `without` mm3 without a living base and `volume` with one (the stored
+    /// solid is 100); every feature takes `ms`.
+    fn living_builds(
+        volume: f64,
+        without: f64,
+        ms: f64,
+    ) -> impl FnMut(&Value, Option<u64>) -> Result<Value, String> {
+        move |d, after| {
+            let mut timeline = timeline(d, after, |_| None);
+            for t in &mut timeline {
+                t["ms"] = json!(ms);
+            }
+            let living = d["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["type"] == "sheet_base");
+            let volume = if living { volume } else { without };
+            Ok(json!({ "bodies": [body(volume)], "timeline": timeline }))
+        }
+    }
+
+    fn has_a_living_base(checked: &Checked) -> bool {
+        checked
+            .part
+            .steps
+            .iter()
+            .any(|s| matches!(s, Step::SheetBase(f) if f.name == "Base1"))
+    }
+
+    #[test]
+    fn a_living_sheet_base_that_equals_the_solid_is_given() {
+        let (checked, opened) = run(
+            with_a_living_base(),
+            living_builds(100.0, 100.0, 10.0),
+            Err(vec![]),
+            Budget::NONE,
+        );
+        assert_eq!(opened, 2, "the history without the base, then the living one");
+        assert!(has_a_living_base(&checked));
+        let types: Vec<_> = checked.document["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["type"].as_str().unwrap())
+            .collect();
+        assert!(types.contains(&"sheet_base"));
+        let codes: Vec<_> = checked
+            .part
+            .losses
+            .iter()
+            .filter(|l| l.subject == "Base1")
+            .map(|l| l.code)
+            .collect();
+        // (the loss that the base is not carried over is the other conversion's)
+        assert_eq!(codes, ["sheet-base", "sheet-k-factor"]);
+        assert!(matches!(
+            &checked.compared,
+            Compared::Solid {
+                verdict: Verdict::Exact,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_living_sheet_base_that_differs_is_never_given() {
+        // the history without the base is the stored solid, with it 130: the history stays
+        let (checked, opened) = run(
+            with_a_living_base(),
+            living_builds(130.0, 100.0, 10.0),
+            Err(vec![]),
+            Budget::NONE,
+        );
+        assert_eq!(opened, 2);
+        assert!(!has_a_living_base(&checked));
+        assert!(checked.part.losses.iter().any(|l| l.code == "feature-error"));
+        assert!(matches!(
+            &checked.compared,
+            Compared::Solid {
+                verdict: Verdict::Exact,
+                ..
+            }
+        ));
+    }
+
+    /// A living base that comes closer to the stored solid and still differs is not given: the
+    /// features after it would stand on a body that is not the file's.
+    #[test]
+    fn a_living_sheet_base_that_only_comes_closer_is_never_given() {
+        let (checked, opened) = run(
+            with_a_living_base(),
+            living_builds(90.0, 50.0, 10.0),
+            Err(vec![]),
+            Budget::NONE,
+        );
+        assert_eq!(opened, 2);
+        assert!(!has_a_living_base(&checked));
+        assert!(matches!(
+            &checked.compared,
+            Compared::Solid {
+                verdict: Verdict::Differs,
+                ..
+            }
+        ));
+    }
+
+    /// Without the stored solid to compare with, a living base is not tried: the part stands
+    /// as the converter wrote it.
+    #[test]
+    fn a_living_sheet_base_is_not_given_without_a_reference() {
+        let mut host = Stub {
+            says: living_builds(100.0, 100.0, 10.0),
+            open: Value::Null,
+            opened: 0,
+        };
+        let part = with_a_living_base();
+        let document = document::write(&part, "plate");
+        let checked = check(
+            part,
+            document,
+            "plate",
+            &Err(vec!["no solid".into()]),
+            &mut host,
+            &mut |_| Err(Vec::new()),
+            Budget::NONE,
+        );
+        assert!(matches!(checked.compared, Compared::NoReference(_)));
+        assert!(!has_a_living_base(&checked));
+        assert!(checked.part.losses.iter().any(|l| l.code == "feature-error"));
+        assert_eq!(host.opened, 0);
+    }
+
+    /// The living design counts as a design the check opens: with no round left it is not
+    /// tried, and the stop says so.
+    #[test]
+    fn the_living_sheet_base_counts_as_a_round() {
+        let budget = Budget {
+            ms: f64::INFINITY,
+            fuel: f64::INFINITY,
+            rounds: 0,
+        };
+        let (checked, opened) = run(
+            with_a_living_base(),
+            living_builds(100.0, 100.0, 10.0),
+            Err(vec![]),
+            budget,
+        );
+        assert_eq!(opened, 1, "the history without the base only");
+        assert!(!has_a_living_base(&checked));
+        assert!(checked.stopped.as_deref().unwrap().contains("Base1"));
+        let budget = Budget { rounds: 1, ..budget };
+        let (checked, opened) = run(
+            with_a_living_base(),
+            living_builds(100.0, 100.0, 10.0),
+            Err(vec![]),
+            budget,
+        );
+        assert_eq!(opened, 2);
+        assert_eq!(checked.spent.rounds, 1);
+        assert!(has_a_living_base(&checked));
+    }
+
+    /// The first design takes over half the time the check may take here (each feature takes
+    /// 3 s): the living design is started only where the time left holds one more, so a check
+    /// never goes past `Budget::PLUGIN`.
+    #[test]
+    fn a_check_with_a_living_base_stays_within_the_time_it_may_take() {
+        let (checked, opened) = run(
+            with_a_living_base(),
+            living_builds(100.0, 100.0, 3000.0),
+            Err(vec![]),
+            Budget::PLUGIN,
+        );
+        assert_eq!(opened, 1, "a second design would have gone past the time the check may take");
+        assert!(checked.spent.ms <= Budget::PLUGIN.ms, "{}", checked.spent.ms);
+        assert!(!has_a_living_base(&checked));
+        assert!(checked.stopped.is_some());
+        // the same check with room for both opens both
+        let (checked, opened) = run(
+            with_a_living_base(),
+            living_builds(100.0, 100.0, 3000.0),
+            Err(vec![]),
+            Budget::NONE,
+        );
+        assert_eq!(opened, 2);
+        assert!(has_a_living_base(&checked));
     }
 }
