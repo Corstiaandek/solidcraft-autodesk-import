@@ -17,6 +17,7 @@
         "input_schema": {
           "type": "object",
           "x-solidcraft-icon": "icons/autodesk_import.svg",
+          "x-solidcraft-field-order": "declared",
           "properties": {
             "content": {
               "type": "string",

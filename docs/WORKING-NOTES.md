@@ -523,9 +523,8 @@ SolidCraft behaviour is that of the supported release (CLAUDE.md) unless a line 
   defaults. A plugin does nothing for it. Scripts, the command line and MCP never read the
   memory, so the batch scripts and the checks are not touched by what a user ticked (one
   headless try with a settings folder of its own agreed; not proven that it was read).
-- **The form**: fields sorted by key, not in the order of `input_schema.properties`; no schema
-  keyword sets the order, so a field meant to come first needs the key that sorts first
-  (`content`, "Feature history"). Fixed width; a dropdown shows about 26 characters of a
+- **The form**: fields sorted by key unless the schema says `"x-solidcraft-field-order":
+  "declared"` (the manifest does: `content`, "Feature history", comes first). Fixed width; a dropdown shows about 26 characters of a
   choice's title (keep titles at most 24). A field's `description` is its tooltip (the owner
   does not want the choices explained there). The manifest's `description` stands above the
   fields (at most 240 characters, no line break); a list in that one line read as a blob. A

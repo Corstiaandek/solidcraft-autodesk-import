@@ -1040,14 +1040,18 @@ mod tests {
         let manifest: Value =
             serde_json::from_str(include_str!("../../../autodesk-import/plugin.json")).unwrap();
         let options = &manifest["runtime"]["entries"][0]["input_schema"]["properties"];
-        // what the import gives: one choice, first in the form, the default first
-        // the form lists the options sorted by key, not in the manifest's order (WORKING-NOTES)
+        // what the import gives: one choice, first in the form (`x-solidcraft-field-order:
+        // declared`), the default first
+        assert_eq!(
+            manifest["runtime"]["entries"][0]["input_schema"]["x-solidcraft-field-order"],
+            json!("declared")
+        );
         assert_eq!(
             options
                 .as_object()
                 .unwrap()
                 .keys()
-                .min()
+                .next()
                 .map(String::as_str),
             Some("content")
         );
