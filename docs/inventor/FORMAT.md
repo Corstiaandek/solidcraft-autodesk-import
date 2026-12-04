@@ -482,6 +482,31 @@ table, FORMAT.md 5):
 | work plane `ce52df42`, work axis `8ef06c89`, work point `ce52df3e`, UCS `4aca204d`, sketch, 3D sketch `3ae9d8da`, decal `7f936baa`, annotations folder `b8cb3560`, folders | never makers |
 | `26287e96` (a folder without a name, 1 of 77 with content) | never a maker; what it is is not known |
 
+### Sheet metal: the Plate
+
+The classes are those of *History* (Face `c4c14b90`, Plate `c65f5855`, Flange `c3dddc08`,
+Contour Flange `a03874b0`, flat pattern `aaf21093`, A-Side Definition `cadc79f0`). The class of
+a Bend or a Corner is not known. Facts below are from the six sheet-metal samples of Autodesk's
+published punch tool files (`inventor-sheet-metal-punchtool-new-ide-files.zip`,
+https://damassets.autodesk.net/content/dam/autodesk/external-assets/support-articles/inventor-sample-files/inventor-sheet-metal-punchtool-new-ide-files.zip),
+read as of 2026-12-04: `Inch/bridge_Double_Up_Inch.ipt`, `Inch/bridge_Single_Up_Inch.ipt`,
+`Inch/round emboss2.ipt`, `Metric/bridge_Double_Up_Metric.ipt`,
+`Metric/bridge_Single_Up_Metric.ipt`, `Metric/round emboss2_metric.ipt`.
+
+- The first sheet-metal entry of each is `Plate1`, class `c65f5855`, a `90874d91` feature node
+  with no children of its own. Its sketch (`90874d11`) is not its child: the sketch and the
+  Plate are the two children of one label, the sketch first. (All six.)
+- The part's parameters (`90874d26`) hold the sheet-metal style's `Thickness` (3.048 mm in
+  `Inch/bridge_Double_Up_Inch.ipt`, `Inch/round emboss2.ipt` and
+  `Metric/bridge_Single_Up_Metric.ipt`; 2 mm in `Inch/bridge_Single_Up_Inch.ipt` and
+  `Metric/bridge_Double_Up_Metric.ipt`; 0.5 mm in `Metric/round emboss2_metric.ipt`) and
+  `BendRadius`, whose formula is the parameter `Thickness` in all six.
+- None of the six has a parameter named `KFactor` or `K_Factor`: the unfold factor is not read.
+
+Not studied: which side of its sketch the Plate's material lies on, the profile of a Plate (no
+`BOUND` of its own was looked for), a Face (none of the six has one) and anything about a Bend
+or a Corner.
+
 ### Client features (entries made by an add-in)
 
 `4ef32ef0` is an entry that an add-in put into the history. 655 nodes in 215 files (releases
@@ -3940,7 +3965,7 @@ as it stands are in `docs/STATUS.md`.
 - **Feature kinds not carried over, by the parts they keep from being exact** (run 30, 2981
   DIFFERS parts; "alone" = parts whose only feature-level root loss is this one, with the
   number of distinct names; "any" = parts that have it at all): sheet metal (plate, bend,
-  corner, flange, "Definition") 241 (135) / 464; surface features (sculpt, surface, boundary
+  corner, flange, "Definition") 241 (135) / 464 (the counts are of run 30, before Face, Plate, Flange and Contour Flange were named as lost features; not redone); surface features (sculpt, surface, boundary
   patch, stitch, surface extrude, delete face) 221 (65) / 371; chamfer with two distances or an
   angle 78 (71) / 108; fillet refused 72 (53) + 44 (13) / 223 + 153; loft 62 (48) / 138;
   `Spur Gear` (a named client feature) 49 (29) / 55; extrude whose profile uses a sketch curve

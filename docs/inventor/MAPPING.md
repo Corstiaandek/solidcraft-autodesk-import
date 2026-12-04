@@ -1317,6 +1317,47 @@ lost (`feature-error`); so does a mirror or pattern with no other source.
 
 **Anything else**: loss `feature-kind` (dropped).
 
+### Sheet metal
+
+A sheet-metal feature (the classes Face, Plate, Flange and Contour Flange: FORMAT.md "Sheet
+metal: the Plate") is a feature of a kind not carried over (`feature-kind` or `feature-error`,
+dropped), as is every other kind this crate does not read. The part as `import` gives it is that
+history, with the Plate lost.
+
+A part with a Plate is converted a second time with the first Plate as a *living flat base*
+(`Part::living_sheet`), and `check()` gives that conversion only when its history measures
+Exact or WithinTolerance against the stored solid. A design that only comes closer to the solid
+and still differs is not given. Without a confirmed living base (no stored solid, check skipped
+or failed, the budget used up, whatever `content` the user chose) the part is the first
+conversion. A consumer that does not run `check()` gets it too.
+
+The living conversion:
+
+- Only a Plate that stands alone is taken (not one under a Face or a flange), and only the
+  first: a second Plate, a Face, a Flange or a Contour Flange is a lost feature, named, with why.
+  The flat pattern and the A-side definition are entries without folded geometry (`feature-aside`).
+- The base is a `sheet_base` from the Plate's sketch (`sheet.flange` of the base type; the
+  regions of the sketch by a point in each, the curves must close into loops one by one), with a
+  sheet rule of the style's `Thickness` and `BendRadius` (any case; also `sheet_thickness`,
+  `bend_radius`), in the design's `sheet` section, not the timeline.
+- The stored solid must be one body, one flat sheet of that thickness with a face on the sketch
+  plane; the side of the material is derived from where the solid lies across the plane.
+- The features after it are converted on the body the file has after the Plate.
+- Losses: `sheet-base` (degraded) and `sheet-k-factor` (degraded): the file's unfold factor is
+  not read; the design document needs one, and it is 0.44, what SolidCraft 0.54.1 gives a rule
+  made without one.
+
+The extra design costs a round of the check's budget (fuel and time, the time estimated by what
+the check has taken so far); none is started that would pass `Budget::PLUGIN.ms`.
+
+Public samples (six of the 16 files of Autodesk's sheet-metal punch tool; each has a single
+Plate, `Plate1`):
+the living base is given for the three `bridge_*`/`round emboss2` pairs, Inch and Metric.
+Not decoded, each a follow-up that needs a public part: Bend and Corner (their class is not
+known), Face (no sample has one), Flange and Contour Flange, a second Plate, Convert to Sheet
+Metal, a stored body recognised as sheet metal, the unfold factor. Nothing is checked against a
+flat pattern.
+
 ## Edges
 
 SolidCraft picks an edge by a point on it. An edge item's u32 values are `index` values of edge

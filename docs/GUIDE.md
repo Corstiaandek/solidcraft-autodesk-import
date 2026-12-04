@@ -107,7 +107,7 @@ priorities are in [STATUS.md](STATUS.md).
 - **Inventor releases:** 2008 to 2027; in releases 2008 to 2013 fewer parts can be checked against the solid stored in the file
 - **Parameters:** names and values; formulas that are a number or another parameter
 - **Sketches:** lines, arcs, circles, points, construction geometry, projected edges, constraints and dimensions
-- **Features:** extrude, revolve, hole, fillet, chamfer, shell, mirror, rectangular and circular pattern, imported and derived bodies
+- **Features:** extrude, revolve, hole, fillet, chamfer, shell, mirror, rectangular and circular pattern, imported and derived bodies; sheet metal: a first Plate that makes a flat sheet lives as a sheet-metal base when the file's solid confirms it, everything else of sheet metal is a named loss
 - **Assemblies:** every part in its place, sub-assemblies followed; joints; cuts and other
   features made in the assembly as the solid they give; weld beads as one solid
 - **Appearance:** each part has the colour and opacity of its Inventor appearance, read from
@@ -116,7 +116,7 @@ priorities are in [STATUS.md](STATUS.md).
 
 ## Not yet
 
-Sweep, loft, surface features, sheet metal, emboss, face draft; features made in an assembly as
+Sweep, loft, surface features, bends and flanges of sheet metal, emboss, face draft; features made in an assembly as
 editable features; assembly constraints in the plugin (the command-line tool writes them);
 drawings. Of an appearance: its image (wood grain, textures), an appearance given to single
 faces or bodies, and one given to a part in an assembly only.
