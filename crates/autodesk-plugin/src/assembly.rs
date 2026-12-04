@@ -370,17 +370,16 @@ pub fn import(
     let bytes = Pieces::new(|piece| design::write(piece).map_err(|e| format!("{e:?}")))
         .document(&imported.checked.written.json)
         .map_err(PluginError::Trap)?;
-    log::log(
-        log::Level::Info,
-        &format!(
-            "Inventor {} assembly: {} bytes of design, {} bytes read, {} designs opened to check; {}",
-            imported.year,
-            bytes,
-            reach.source.bytes_read(),
-            imported.checked.opened,
-            imported.report["summary"].as_str().unwrap_or("")
-        ),
-    );
+    if let Some(line) = autodesk_core::host_log::Logger::default().line(&format!(
+        "Inventor {} assembly: {} bytes of design, {} bytes read, {} designs opened to check; {}",
+        imported.year,
+        bytes,
+        reach.source.bytes_read(),
+        imported.checked.opened,
+        imported.report["summary"].as_str().unwrap_or("")
+    )) {
+        log::log(log::Level::Info, &line);
+    }
     control::progress(1.0, "Done");
     #[cfg(all(feature = "probe", target_arch = "wasm32"))]
     let imported = {

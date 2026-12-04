@@ -567,6 +567,9 @@ SolidCraft behaviour is that of the supported release (CLAUDE.md) unless a line 
   - `deadline_ms` 1 to 600 000 for an importer (30 000 for a command), no approval; 3 600 000 is
     refused.
   - A change of the limits changes the approval hash but adds no kind of approval.
+  - `log`: one message over 1 KiB, or more than 64 KiB in one call, ends the import with `log
+    size`. Every line goes through `autodesk_core::host_log::Logger`, which cuts a long one in
+    the middle.
   - The manifest asks for the most of each that needs nothing from the user: 100 000 000 000,
     128, 600 000. To try other ceilings headless: `--plugin-limits FILE` with `{"max_fuel": N,
     "max_memory_mib": M}` and, at Install, `"approve": {"memory_mib": M}`.

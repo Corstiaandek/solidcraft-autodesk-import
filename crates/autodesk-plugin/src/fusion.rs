@@ -104,14 +104,13 @@ pub fn import(file: &FileInfo, colors: bool) -> Result<String, PluginError> {
     let mut told = given.told;
     told["details"]["budget"]["memory_mib"] = json!((memory_now() / 1048576.0 * 10.0).round() / 10.0);
     told["details"]["design_bytes"] = json!(bytes);
-    log::log(
-        log::Level::Info,
-        &format!(
-            "Fusion design: {bytes} bytes of design, {} designs staged to check; {}",
-            given.checked.staged,
-            told["summary"].as_str().unwrap_or("")
-        ),
-    );
+    if let Some(line) = autodesk_core::host_log::Logger::default().line(&format!(
+        "Fusion design: {bytes} bytes of design, {} designs staged to check; {}",
+        given.checked.staged,
+        told["summary"].as_str().unwrap_or("")
+    )) {
+        log::log(log::Level::Info, &line);
+    }
     control::progress(1.0, "Done");
     Ok(told.to_string())
 }

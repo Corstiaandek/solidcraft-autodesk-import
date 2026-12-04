@@ -923,17 +923,16 @@ impl Guest for Plugin {
         for chunk in bytes.chunks(CHUNK) {
             design::write(chunk)?;
         }
-        log::log(
-            log::Level::Info,
-            &format!(
-                "Inventor {} ({}): {} steps, {} losses; {}",
-                checked.part.release.year,
-                checked.part.layout,
-                checked.part.steps.len(),
-                checked.part.losses.len() + checked.losses.len(),
-                outcome.words
-            ),
-        );
+        if let Some(line) = autodesk_core::host_log::Logger::default().line(&format!(
+            "Inventor {} ({}): {} steps, {} losses; {}",
+            checked.part.release.year,
+            checked.part.layout,
+            checked.part.steps.len(),
+            checked.part.losses.len() + checked.losses.len(),
+            outcome.words
+        )) {
+            log::log(log::Level::Info, &line);
+        }
         control::progress(1.0, "Done");
         Ok(report(&checked, &outcome, &plan).to_string())
     }
